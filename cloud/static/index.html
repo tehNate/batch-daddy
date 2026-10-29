@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BatchDaddy — Tracker</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --dim:#8b949e; --gold:#f5c518; --green:#3fb950; --red:#f85149; --blue:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width:1200px; margin:0 auto; padding:24px; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; margin-bottom:18px; }
+  h1 { margin:0; font-size:24px; letter-spacing:-.3px; }
+  h1 span { color:var(--gold); }
+  .badge { display:inline-block; padding:3px 9px; border:1px solid var(--border); border-radius:999px; color:var(--dim); font-size:12px; }
+  .badge.live { color:var(--green); border-color:var(--green); }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:12px; margin-bottom:18px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .card .k { color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:.4px; }
+  .card .v { font-size:24px; font-weight:700; margin-top:4px; }
+  .card .v.gold { color:var(--gold); } .card .v.green { color:var(--green); }
+  section { background:var(--card); border:1px solid var(--border); border-radius:10px; margin-bottom:16px; overflow:hidden; }
+  section h2 { margin:0; padding:13px 16px; font-size:14px; border-bottom:1px solid var(--border); color:var(--dim); text-transform:uppercase; letter-spacing:.5px; }
+  table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:9px 12px; border-bottom:1px solid #21262d; font-size:13px; vertical-align:top; }
+  th { color:var(--dim); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.4px; }
+  tr:last-child td { border-bottom:none; }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:var(--dim); }
+  .ok { color:var(--green); } .warn { color:var(--gold); } .err { color:var(--red); }
+  .empty { padding:18px; color:var(--dim); }
+  footer { color:var(--dim); font-size:12px; padding:8px 0 30px; }
+  a { color:var(--blue); } code { background:#0b0f14; padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Batch<span>Daddy</span> <span style="color:var(--dim);font-size:14px;font-weight:400">Tracker</span></h1>
+      <div class="mono" id="meta">loading…</div>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center">
+      <a class="badge" style="text-decoration:none" href="https://github.com/tehNate/npu-king/releases">⬇ NPU King APK</a>
+      <a class="badge" style="text-decoration:none" href="https://github.com/tehNate/npu-king">NPU King repo</a>
+      <span class="badge live" id="live">● live</span>
+    </div>
+  </header>
+
+  <div class="cards">
+    <div class="card"><div class="k">Workers</div><div class="v" id="workers">—</div><div class="mono" id="online">— online</div></div>
+    <div class="card"><div class="k">Jobs</div><div class="v" id="jobs">—</div><div class="mono" id="jobsState">—</div></div>
+    <div class="card"><div class="k">Tasks done</div><div class="v" id="tasks">—</div><div class="mono" id="tasksState">—</div></div>
+    <div class="card"><div class="k">BATCH pending</div><div class="v gold" id="pending">—</div><div class="mono" id="rates">—</div></div>
+    <div class="card"><div class="k">BATCH paid</div><div class="v green" id="paid">—</div><div class="mono" id="asset">—</div></div>
+    <div class="card"><div class="k">Phone uptime</div><div class="v" id="uptime">—</div><div class="mono">active seconds</div></div>
+  </div>
+
+  <section>
+    <h2>Companies / Pools</h2>
+    <div id="companiesTable"><div class="empty">Loading…</div></div>
+  </section>
+
+  <section>
+    <h2>Workers / Phones</h2>
+    <div id="workersTable"><div class="empty">Loading…</div></div>
+  </section>
+
+  <section>
+    <h2>Batch Jobs</h2>
+    <div id="jobsTable"><div class="empty">Loading…</div></div>
+  </section>
+
+  <section>
+    <h2>Payout Batches</h2>
+    <div id="payoutsTable"><div class="empty">Loading…</div></div>
+  </section>
+
+  <footer>
+    API: <a href="/docs">/docs</a> · <a href="/api/tracker/summary">/api/tracker/summary</a> · BATCH is a dev-chain beta token.<br>
+    Rewards: phone uptime + completed batch tasks. Payouts are batched to the SS58 address set in NPU King.
+    Companies bring their own CoCo sub-coin and sign their own payouts; the tracker never holds treasury keys.
+  </footer>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const fmt = n => (n === null || n === undefined) ? '—' : Number(n).toLocaleString(undefined,{maximumFractionDigits:4});
+const short = a => a ? a.slice(0,6)+'…'+a.slice(-5) : '—';
+const when = ts => { if(!ts) return '—'; const d = new Date(Number(ts)*1000); const s=(Date.now()-d.getTime())/1000; if(s<60)return Math.max(0,Math.round(s))+'s ago'; if(s<3600)return Math.round(s/60)+'m ago'; if(s<86400)return Math.round(s/3600)+'h ago'; return d.toLocaleDateString(); };
+const stateClass = s => /COMPLETE|DONE|paid/i.test(s) ? 'ok' : /FAIL|error/i.test(s) ? 'err' : 'warn';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function jget(url){ const r=await fetch(url,{cache:'no-store'}); if(!r.ok) throw new Error(url+' '+r.status); return r.json(); }
+
+async function load(){
+  try {
+    const [s, w, j, p, co] = await Promise.all([
+      jget('/api/tracker/summary'), jget('/api/workers'), jget('/api/jobs'),
+      jget('/api/tracker/payouts'), jget('/api/companies')
+    ]);
+    $('live').textContent = '● live'; $('live').className='badge live';
+    $('meta').textContent = `Asset #${s.asset_id || '—'} · treasury ${short(s.treasury_address)}`;
+    $('workers').textContent = fmt(s.workers); $('online').textContent = `${s.online} online`;
+    const jstate = s.jobs_by_state || {};
+    $('jobs').textContent = Object.values(jstate).reduce((a,b)=>a+b,0);
+    $('jobsState').textContent = Object.entries(jstate).map(([k,v])=>`${v} ${k.toLowerCase()}`).join(' · ') || 'none';
+    const tstate = s.tasks_by_status || {};
+    $('tasks').textContent = fmt(tstate.DONE || 0);
+    $('tasksState').textContent = Object.entries(tstate).map(([k,v])=>`${v} ${k.toLowerCase()}`).join(' · ') || 'none';
+    $('pending').textContent = fmt(s.pending_batch);
+    $('paid').textContent = fmt(s.paid_batch);
+    $('rates').textContent = `${s.reward_uptime_per_hour}/hr · ${s.reward_task}/task · cap ${s.daily_cap}/day`;
+    $('asset').textContent = s.asset_id ? `asset #${s.asset_id}` : 'not configured';
+    $('uptime').textContent = fmt(Math.round(s.uptime_seconds));
+
+    const cs = co.companies || [];
+    const csums = await Promise.all(cs.map(c =>
+      jget('/api/companies/' + encodeURIComponent(c.slug) + '/summary').catch(() => null)
+    ));
+    $('companiesTable').innerHTML = cs.length ? `<table><thead><tr><th>Company</th><th>Slug</th><th>Coin</th><th>Workers</th><th>Pending</th><th>Paid</th><th>Status</th></tr></thead><tbody>` +
+      cs.map((c, i) => {
+        const sum = csums[i] || {};
+        return `<tr><td>${esc(c.name)}</td><td class="mono">${esc(c.slug)}</td><td>#${c.asset_id} ${esc(c.coin_symbol || '')}</td><td>${fmt(sum.workers || 0)}</td><td>${fmt(sum.pending_company_coin || 0)}</td><td>${fmt(sum.paid_company_coin || 0)}</td><td class="${c.status === 'active' ? 'ok' : 'warn'}">${esc(c.status)}</td></tr>`;
+      }).join('') + `</tbody></table>` : '<div class="empty">No companies yet. Create one with <code>POST /api/companies</code> (admin token).</div>';
+
+    const ws = w.workers || [];
+    $('workersTable').innerHTML = ws.length ? `<table><thead><tr><th>Worker</th><th>Device</th><th>NPU</th><th>Status</th><th>Battery</th><th>Seen</th><th>Payout</th><th>BATCH</th></tr></thead><tbody>` +
+      ws.map(x => `<tr><td class="mono">${x.worker_id}</td><td>${esc(x.device_name || '—')}<div class="mono">${esc(x.worker_id || '')}</div></td><td>${esc(x.chipset || '—')}<div class="mono">${esc(x.vendor || '')} ${esc(x.driver || '')}</div></td><td class="${x.online?'ok':'err'}">${x.online?'online':'offline'}<div class="mono">${esc(x.status || '')}</div></td><td>${fmt(x.battery_pct)}% ${x.charging?'⚡':''}</td><td>${when(x.last_seen)}</td><td class="mono">${short(x.payout_address)}</td><td>${fmt(x.pending_batch)}</td></tr>`).join('') +
+      `</tbody></table>` : '<div class="empty">No workers yet. Install NPU King and press START WORKER.</div>';
+
+    const js = j.jobs || [];
+    $('jobsTable').innerHTML = js.length ? `<table><thead><tr><th>Job</th><th>Name</th><th>Type</th><th>State</th><th>Tasks</th><th>Created</th></tr></thead><tbody>` +
+      js.map(x => `<tr><td class="mono">${x.job_id}</td><td>${esc(x.name)}</td><td>${esc(x.job_type)}</td><td class="${stateClass(x.state)}">${esc(x.state)}</td><td>${x.completed}/${x.total_tasks}${x.failed?` (${x.failed} failed)`:''}</td><td>${when(x.created_at)}</td></tr>`).join('') +
+      `</tbody></table>` : '<div class="empty">No jobs yet. Submit one with <code>bdcli</code> or the REST API.</div>';
+
+    const ps = p.payouts || [];
+    $('payoutsTable').innerHTML = ps.length ? `<table><thead><tr><th>Batch</th><th>Created</th><th>Status</th><th>Recipients</th><th>BATCH</th><th>Tx</th></tr></thead><tbody>` +
+      ps.map(x => `<tr><td class="mono">${x.payout_id}</td><td>${x.created_at}</td><td class="${stateClass(x.status)}">${x.status}</td><td>${x.count}</td><td>${fmt(x.total)}</td><td class="mono">${x.tx_hash?short(x.tx_hash):'—'}</td></tr>`).join('') +
+      `</tbody></table>` : '<div class="empty">No payout batches yet.</div>';
+  } catch(e) {
+    $('live').textContent = '● offline'; $('live').className='badge err'; $('meta').textContent = e.message;
+  }
+}
+load(); setInterval(load, 10000);
+</script>
+</body>
+</html>

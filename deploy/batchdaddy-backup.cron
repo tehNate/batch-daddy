@@ -1,0 +1,5 @@
+# BatchDaddy backups — install with `crontab -e` on the matching host.
+# Tracker host: nightly SQLite backup (14-day retention inside the script).
+17 3 * * * /opt/batchdaddy/backup-db.sh
+# Public nginx host: pull the backups off-box and keep 30 days.
+17 4 * * * rsync -a root@tracker-host:/opt/batchdaddy/backups/ /var/backups/batchdaddy-tracker/ && find /var/backups/batchdaddy-tracker -name 'tracker-*.db' -mtime +30 -delete

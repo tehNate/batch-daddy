@@ -1,0 +1,146 @@
+syntax = "proto3";
+
+package batchdaddy;
+
+service BatchDaddy {
+  // Phone -> Cloud: register as worker
+  rpc RegisterWorker(RegisterRequest) returns (RegisterResponse);
+
+  // Phone -> Cloud: heartbeat with status
+  rpc Heartbeat(stream HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Desktop -> Cloud: submit a batch job
+  rpc SubmitJob(JobSubmitRequest) returns (JobSubmitResponse);
+
+  // Phone -> Cloud: pull tasks when idle
+  rpc PullTask(TaskRequest) returns (stream Task);
+
+  // Phone -> Cloud: push results back
+  rpc PushResult(stream ResultChunk) returns (ResultAck);
+
+  // Desktop -> Cloud: get job status
+  rpc GetJobStatus(JobStatusRequest) returns (JobStatusResponse);
+}
+
+// Capabilities reported by worker phones
+message NPUCapability {
+  string chipset = 1;
+  string driver = 2;
+  string api_level = 3;
+  float compute_units = 4;
+  float max_memory_mb = 5;
+  repeated string supported_ops = 6;
+}
+
+message RegisterRequest {
+  string device_id = 1;
+  string device_name = 2;
+  NPUCapability npu = 3;
+  float battery_pct = 4;
+  bool charging = 5;
+  string android_version = 6;
+}
+
+message RegisterResponse {
+  string worker_id = 1;
+  string api_token = 2;
+  int32 heartbeat_interval_s = 3;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  float battery_pct = 2;
+  bool charging = 3;
+  float cpu_load = 4;
+  float npu_load = 5;
+  int32 memory_used_mb = 6;
+  enum Status {
+    IDLE = 0;
+    WORKING = 1;
+    PAUSED = 2;
+    OFF = 3;
+  }
+  Status status = 7;
+}
+
+message HeartbeatResponse {
+  bool acknowledged = 1;
+  int32 backoff_s = 2;
+}
+
+// Job types — the NPU workload to run
+enum JobType {
+  TENSOR_MATMUL = 0;
+  MODEL_INFERENCE = 1;
+  CUSTOM_BINARY = 2;
+}
+
+message JobSubmitRequest {
+  string job_name = 1;
+  JobType job_type = 2;
+  bytes payload = 3;         // serialized model / binary
+  bytes input_data = 4;      // batch input
+  int32 target_workers = 5;  // 0 = any
+  string preferred_chipset = 6;
+  int32 priority = 7;        // 0-100
+  string callback_url = 8;   // optional webhook
+}
+
+message JobSubmitResponse {
+  string job_id = 1;
+  bool accepted = 2;
+  int32 estimated_workers = 3;
+}
+
+message TaskRequest {
+  string worker_id = 1;
+  int32 max_tasks = 2;
+  NPUCapability npu = 3;  // so cloud can match
+}
+
+message Task {
+  string job_id = 1;
+  string task_id = 2;
+  bytes payload = 3;
+  bytes input_data = 4;
+  int32 timeout_s = 5;
+  int32 priority = 6;
+}
+
+message ResultChunk {
+  string worker_id = 1;
+  string job_id = 2;
+  string task_id = 3;
+  int32 chunk_index = 4;
+  bytes data = 5;
+  bool final = 6;
+  float compute_time_ms = 7;
+  string error = 8;
+}
+
+message ResultAck {
+  bool received = 1;
+  bool job_complete = 2;
+}
+
+message JobStatusRequest {
+  string job_id = 1;
+  string api_key = 2;
+}
+
+message JobStatusResponse {
+  string job_id = 1;
+  enum State {
+    QUEUED = 0;
+    DISPATCHING = 1;
+    PROCESSING = 2;
+    COMPLETE = 3;
+    FAILED = 4;
+  }
+  State state = 2;
+  int32 total_tasks = 3;
+  int32 completed = 4;
+  int32 failed = 5;
+  int32 workers_assigned = 6;
+  bytes result_preview = 7;
+}

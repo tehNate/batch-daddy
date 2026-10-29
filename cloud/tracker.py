@@ -1,0 +1,824 @@
+"""
+BatchDaddy tracker — persistent SQLite store, REST API, rewards, payouts.
+
+The FastAPI app lives in cloud/main.py. This module adds `/api/*` routes and
+the dashboard static mount. The Android worker uses REST over HTTPS; the
+desktop CLI can keep using gRPC (main.py wires gRPC to the same functions).
+
+No chain keys live here. BATCH payouts are prepared here and executed by the
+separate batchdaddy-payout script on the public nginx host.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import math
+import os
+import re
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+import company
+
+DB_PATH = os.environ.get("BATCHDADDY_DB", "/opt/batchdaddy/tracker.db")
+ADMIN_TOKEN = os.environ.get("BATCHDADDY_ADMIN_TOKEN", "")
+ASSET_ID = os.environ.get("BATCH_ASSET_ID", "")
+TREASURY_ADDRESS = os.environ.get("BATCH_TREASURY_ADDRESS", "")
+REWARD_UPTIME_PER_HOUR = float(os.environ.get("BATCH_REWARD_UPTIME_PER_HOUR", "1.0"))
+REWARD_TASK = float(os.environ.get("BATCH_REWARD_TASK", "0.1"))
+DAILY_CAP = float(os.environ.get("BATCH_DAILY_CAP", "50"))
+ONLINE_SECONDS = int(os.environ.get("BATCHDADDY_ONLINE_SECONDS", "120"))
+
+B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+# ─── SQLite helpers ──────────────────────────────────────────────────
+
+def _now() -> float:
+    return time.time()
+
+
+def _iso(ts: Optional[float] = None) -> str:
+    return datetime.fromtimestamp(ts or _now(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def connect() -> sqlite3.Connection:
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=15000")
+    return c
+
+
+def init_db() -> None:
+    with connect() as c:
+        c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS workers (
+              worker_id TEXT PRIMARY KEY,
+              device_id TEXT UNIQUE NOT NULL,
+              device_name TEXT,
+              chipset TEXT,
+              vendor TEXT,
+              driver TEXT,
+              api_level TEXT,
+              compute_units REAL DEFAULT 0,
+              max_memory_mb REAL DEFAULT 0,
+              android_version TEXT,
+              payout_address TEXT,
+              api_token TEXT NOT NULL,
+              registered_at REAL NOT NULL,
+              last_seen REAL NOT NULL,
+              status TEXT DEFAULT 'IDLE',
+              battery_pct REAL DEFAULT 0,
+              charging INTEGER DEFAULT 0,
+              paid_active_seconds REAL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+              job_id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              job_type TEXT DEFAULT 'TENSOR_MATMUL',
+              priority INTEGER DEFAULT 50,
+              target_workers INTEGER DEFAULT 1,
+              state TEXT DEFAULT 'QUEUED',
+              total_tasks INTEGER DEFAULT 0,
+              completed INTEGER DEFAULT 0,
+              failed INTEGER DEFAULT 0,
+              submitter TEXT,
+              created_at REAL NOT NULL,
+              completed_at REAL
+            );
+            CREATE TABLE IF NOT EXISTS tasks (
+              task_id TEXT PRIMARY KEY,
+              job_id TEXT NOT NULL,
+              status TEXT DEFAULT 'PENDING',
+              assigned_worker TEXT,
+              payload_b64 TEXT,
+              input_b64 TEXT,
+              timeout_s INTEGER DEFAULT 300,
+              priority INTEGER DEFAULT 50,
+              assigned_at REAL,
+              completed_at REAL,
+              compute_time_ms REAL,
+              error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_tasks_job ON tasks(job_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE TABLE IF NOT EXISTS heartbeats (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              worker_id TEXT NOT NULL,
+              ts REAL NOT NULL,
+              battery_pct REAL,
+              charging INTEGER,
+              cpu_load REAL,
+              npu_load REAL,
+              memory_used_mb INTEGER,
+              status TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_hb_worker_time ON heartbeats(worker_id, ts);
+            CREATE TABLE IF NOT EXISTS usage_daily (
+              worker_id TEXT NOT NULL,
+              date TEXT NOT NULL,
+              active_seconds REAL DEFAULT 0,
+              charging_seconds REAL DEFAULT 0,
+              tasks_completed INTEGER DEFAULT 0,
+              compute_ms REAL DEFAULT 0,
+              PRIMARY KEY (worker_id, date)
+            );
+            CREATE TABLE IF NOT EXISTS reward_ledger (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              worker_id TEXT NOT NULL,
+              payout_address TEXT,
+              kind TEXT NOT NULL,
+              amount REAL NOT NULL,
+              job_id TEXT,
+              task_id TEXT,
+              status TEXT DEFAULT 'pending',
+              payout_id TEXT,
+              tx_hash TEXT,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reward_worker_status ON reward_ledger(worker_id, status);
+            CREATE TABLE IF NOT EXISTS payouts (
+              payout_id TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL,
+              total REAL DEFAULT 0,
+              count INTEGER DEFAULT 0,
+              tx_hash TEXT,
+              status TEXT DEFAULT 'prepared',
+              note TEXT
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+              key TEXT PRIMARY KEY,
+              value TEXT
+            );
+            """
+        )
+        cols = [r[1] for r in c.execute("PRAGMA table_info(workers)").fetchall()]
+        if "device_secret_hash" not in cols:
+            c.execute("ALTER TABLE workers ADD COLUMN device_secret_hash TEXT DEFAULT ''")
+        c.commit()
+    company.ensure_schema(c)
+
+
+# ─── SS58 validation (prefix 42) ─────────────────────────────────────
+
+def _b58decode(s: str) -> bytes:
+    num = 0
+    for ch in s:
+        idx = B58_ALPHABET.find(ch)
+        if idx < 0:
+            raise ValueError("bad base58")
+        num = num * 58 + idx
+    raw = num.to_bytes((num.bit_length() + 7) // 8, "big") if num else b""
+    pad = 0
+    for ch in s:
+        if ch == "1":
+            pad += 1
+        else:
+            break
+    return b"\x00" * pad + raw
+
+
+def valid_ss58(address: str) -> bool:
+    try:
+        raw = _b58decode((address or "").strip())
+        if len(raw) != 35 or raw[0] != 42:
+            return False
+        checksum = hashlib.blake2b(b"SS58PRE" + raw[:33], digest_size=64).digest()[:2]
+        return checksum == raw[33:35]
+    except Exception:
+        return False
+
+
+# ─── Models ─────────────────────────────────────────────────────────
+
+class NPUIn(BaseModel):
+    chipset: str = ""
+    vendor: str = ""
+    driver: str = ""
+    api_level: str = ""
+    compute_units: float = 0
+    max_memory_mb: float = 0
+    supported_ops: list[str] = Field(default_factory=list)
+
+
+class RegisterIn(BaseModel):
+    device_id: str
+    device_secret: str = ""
+    device_name: str = ""
+    npu: NPUIn = Field(default_factory=NPUIn)
+    battery_pct: float = 0
+    charging: bool = False
+    android_version: str = ""
+    payout_address: str = ""
+
+
+class HeartbeatIn(BaseModel):
+    worker_id: str
+    token: str = ""
+    battery_pct: float = 0
+    charging: bool = False
+    cpu_load: float = 0
+    npu_load: float = 0
+    memory_used_mb: int = 0
+    status: str = "IDLE"
+
+
+class NextTaskIn(BaseModel):
+    worker_id: str
+    token: str = ""
+    max_tasks: int = 1
+
+
+class ResultIn(BaseModel):
+    worker_id: str
+    token: str = ""
+    job_id: str
+    task_id: str
+    data_b64: str = ""
+    compute_time_ms: float = 0
+    error: str = ""
+
+
+class JobIn(BaseModel):
+    job_name: str
+    job_type: str = "TENSOR_MATMUL"
+    company_slug: str = ""
+    input_b64: str = ""
+    payload_b64: str = ""
+    target_workers: int = 1
+    priority: int = 50
+    submitter: str = ""
+
+
+class PayoutConfirmIn(BaseModel):
+    batch_id: str
+    tx_hash: str
+    results: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ─── Workers / usage ────────────────────────────────────────────────
+
+def _secret_hash(secret: str) -> str:
+    return hashlib.sha256((secret or "").encode()).hexdigest()
+
+
+def register_worker(data: RegisterIn, require_secret: bool = True) -> dict[str, Any]:
+    payout = (data.payout_address or "").strip()
+    if payout and not valid_ss58(payout):
+        raise ValueError("Invalid SS58 payout address (prefix 42)")
+    if require_secret and not data.device_secret:
+        raise ValueError("device_secret required")
+    secret_hash = _secret_hash(data.device_secret) if data.device_secret else ""
+    now = _now()
+    with connect() as c:
+        row = c.execute("SELECT * FROM workers WHERE device_id = ?", (data.device_id,)).fetchone()
+        if row:
+            stored = row["device_secret_hash"] or ""
+            if require_secret and stored and not hmac.compare_digest(stored, secret_hash):
+                raise PermissionError("Device already registered with a different secret")
+            worker_id = row["worker_id"]
+            token = row["api_token"]
+            c.execute(
+                """UPDATE workers SET device_name=?, chipset=?, vendor=?, driver=?, api_level=?,
+                   compute_units=?, max_memory_mb=?, android_version=?,
+                   payout_address=COALESCE(NULLIF(?, ''), payout_address),
+                   device_secret_hash=COALESCE(NULLIF(?, ''), device_secret_hash),
+                   last_seen=?, battery_pct=?, charging=?, status='IDLE'
+                   WHERE worker_id=?""",
+                (data.device_name, data.npu.chipset, data.npu.vendor, data.npu.driver,
+                 data.npu.api_level, data.npu.compute_units, data.npu.max_memory_mb,
+                 data.android_version, payout, secret_hash, now, data.battery_pct,
+                 int(data.charging), worker_id),
+            )
+        else:
+            worker_id = uuid.uuid4().hex[:8]
+            token = uuid.uuid4().hex
+            c.execute(
+                """INSERT INTO workers
+                   (worker_id, device_id, device_name, chipset, vendor, driver, api_level,
+                    compute_units, max_memory_mb, android_version, payout_address, api_token,
+                    device_secret_hash, registered_at, last_seen, status, battery_pct, charging)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (worker_id, data.device_id, data.device_name, data.npu.chipset, data.npu.vendor,
+                 data.npu.driver, data.npu.api_level, data.npu.compute_units, data.npu.max_memory_mb,
+                 data.android_version, payout, token, secret_hash, now, now, "IDLE",
+                 data.battery_pct, int(data.charging)),
+            )
+        c.commit()
+    return {
+        "worker_id": worker_id,
+        "api_token": token,
+        "heartbeat_interval_s": 30,
+        "payout_address": payout or None,
+        "asset_id": ASSET_ID,
+    }
+
+
+def _worker(c: sqlite3.Connection, worker_id: str) -> sqlite3.Row:
+    row = c.execute("SELECT * FROM workers WHERE worker_id = ?", (worker_id,)).fetchone()
+    if not row:
+        raise ValueError("Worker not registered")
+    return row
+
+
+def heartbeat(data: HeartbeatIn, allow_legacy: bool = False) -> dict[str, Any]:
+    now = _now()
+    with connect() as c:
+        row = _worker(c, data.worker_id)
+        if not allow_legacy and data.token != row["api_token"]:
+            raise PermissionError("Invalid worker token")
+        prev = row["last_seen"] or now
+        delta = now - prev
+        if delta < 0 or delta > 300:
+            delta = 0
+        c.execute(
+            """UPDATE workers SET last_seen=?, battery_pct=?, charging=?, status=? WHERE worker_id=?""",
+            (now, data.battery_pct, int(data.charging), data.status or "IDLE", data.worker_id),
+        )
+        c.execute(
+            """INSERT INTO heartbeats (worker_id, ts, battery_pct, charging, cpu_load, npu_load, memory_used_mb, status)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (data.worker_id, now, data.battery_pct, int(data.charging), data.cpu_load,
+             data.npu_load, data.memory_used_mb, data.status or "IDLE"),
+        )
+        if delta > 0:
+            day = _today()
+            c.execute(
+                """INSERT INTO usage_daily (worker_id, date, active_seconds, charging_seconds)
+                   VALUES (?,?,?,?)
+                   ON CONFLICT(worker_id, date) DO UPDATE SET
+                     active_seconds = active_seconds + excluded.active_seconds,
+                     charging_seconds = charging_seconds + excluded.charging_seconds""",
+                (data.worker_id, day, delta, delta if data.charging else 0),
+            )
+        c.commit()
+    return {"acknowledged": True, "backoff_s": 30}
+
+
+# ─── Jobs / tasks ───────────────────────────────────────────────────
+
+def create_job(data: JobIn) -> dict[str, Any]:
+    job_id = uuid.uuid4().hex[:12]
+    now = _now()
+    with connect() as c:
+        company_row = company._company_by_slug(c, data.company_slug) if data.company_slug else None
+        if data.company_slug and not company_row:
+            raise ValueError("Company not found")
+        company_id = company_row["company_id"] if company_row else company.DEFAULT_COMPANY
+        asset_id = company_row["asset_id"] if company_row else None
+        if company_row:
+            workers = c.execute(
+                "SELECT COUNT(*) AS n FROM company_members WHERE company_id=? AND status='active'",
+                (company_id,),
+            ).fetchone()["n"]
+        else:
+            workers = c.execute("SELECT COUNT(*) AS n FROM workers").fetchone()["n"]
+        n = data.target_workers or workers or 1
+        n = max(0, min(n, 1000))
+        c.execute(
+            """INSERT INTO jobs (job_id, name, job_type, priority, target_workers, state,
+               total_tasks, completed, failed, submitter, created_at, company_id, reward_asset_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (job_id, data.job_name, data.job_type, data.priority, n, "DISPATCHING", n, 0, 0,
+             data.submitter or None, now, company_id, asset_id),
+        )
+        for i in range(n):
+            tid = f"{job_id}-{i}"
+            c.execute(
+                """INSERT INTO tasks (task_id, job_id, status, payload_b64, input_b64, priority)
+                   VALUES (?,?,?,?,?,?)""",
+                (tid, job_id, "PENDING", data.payload_b64, data.input_b64, data.priority),
+            )
+        c.commit()
+    return {"job_id": job_id, "accepted": True, "estimated_workers": n, "total_tasks": n}
+
+
+def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Optional[dict[str, Any]]:
+    with connect() as c:
+        row = _worker(c, worker_id)
+        if not allow_legacy and token != row["api_token"]:
+            raise PermissionError("Invalid worker token")
+        now = _now()
+        # Claim atomically: one task can never be handed to two workers.
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """UPDATE tasks SET status='PENDING', assigned_worker=NULL, assigned_at=NULL
+               WHERE status='ASSIGNED' AND assigned_at IS NOT NULL AND assigned_at + timeout_s < ?""",
+            (now,),
+        )
+        company_ids = company.worker_company_ids(c, worker_id)
+        placeholders = ','.join('?' for _ in company_ids)
+        task = c.execute(
+            f"""SELECT t.* FROM tasks t JOIN jobs j ON j.job_id = t.job_id
+                WHERE t.status='PENDING'
+                  AND (j.company_id IS NULL OR j.company_id IN ({placeholders}))
+                ORDER BY t.priority DESC, t.rowid ASC LIMIT 1""",
+            tuple(company_ids),
+        ).fetchone()
+        if not task:
+            c.commit()
+            return None
+        c.execute(
+            "UPDATE tasks SET status='ASSIGNED', assigned_worker=?, assigned_at=? WHERE task_id=?",
+            (worker_id, now, task["task_id"]),
+        )
+        c.execute("UPDATE jobs SET state='PROCESSING' WHERE job_id=? AND state='DISPATCHING'", (task["job_id"],))
+        c.commit()
+        return {
+            "job_id": task["job_id"],
+            "task_id": task["task_id"],
+            "payload_b64": task["payload_b64"] or "",
+            "input_b64": task["input_b64"] or "",
+            "timeout_s": task["timeout_s"],
+            "priority": task["priority"],
+        }
+
+
+def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
+    with connect() as c:
+        row = _worker(c, data.worker_id)
+        if not allow_legacy and data.token != row["api_token"]:
+            raise PermissionError("Invalid worker token")
+        task = c.execute("SELECT * FROM tasks WHERE task_id=? AND job_id=?", (data.task_id, data.job_id)).fetchone()
+        if not task:
+            raise ValueError("Task not found")
+        if task["status"] != "ASSIGNED" or task["assigned_worker"] != data.worker_id:
+            raise ValueError("Task is not assigned to this worker")
+        now = _now()
+        ok = not data.error
+        c.execute(
+            """UPDATE tasks SET status=?, assigned_worker=?, completed_at=?, compute_time_ms=?, error=?
+               WHERE task_id=?""",
+            ("DONE" if ok else "FAILED", data.worker_id, now, data.compute_time_ms,
+             data.error or None, data.task_id),
+        )
+        if ok:
+            c.execute("UPDATE jobs SET completed = completed + 1 WHERE job_id=?", (data.job_id,))
+        else:
+            c.execute("UPDATE jobs SET failed = failed + 1 WHERE job_id=?", (data.job_id,))
+        job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
+        if job and job["completed"] + job["failed"] >= job["total_tasks"]:
+            state = "COMPLETE" if job["failed"] == 0 else "FAILED"
+            c.execute("UPDATE jobs SET state=?, completed_at=? WHERE job_id=?", (state, now, data.job_id))
+        if ok:
+            c.execute(
+                """INSERT INTO usage_daily (worker_id, date, tasks_completed, compute_ms)
+                   VALUES (?,?,1,?)
+                   ON CONFLICT(worker_id, date) DO UPDATE SET
+                     tasks_completed = tasks_completed + 1,
+                     compute_ms = compute_ms + excluded.compute_ms""",
+                (data.worker_id, _today(), data.compute_time_ms),
+            )
+            _accrue_task_reward(c, row, data)
+        c.commit()
+    return {"received": True, "job_complete": bool(job and job["completed"] + job["failed"] >= job["total_tasks"])}
+
+
+def _accrue_task_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: ResultIn) -> None:
+    if company.accrue_company_reward(c, worker, data):
+        return
+    address = worker["payout_address"]
+    if not address:
+        return
+    today_total = c.execute(
+        "SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE worker_id=? AND substr(created_at,1,10)=?",
+        (worker["worker_id"], _today()),
+    ).fetchone()["s"]
+    remaining = max(0.0, DAILY_CAP - float(today_total or 0))
+    amount = math.floor(min(REWARD_TASK, remaining) * 100 + 1e-9) / 100
+    if amount <= 0:
+        return
+    c.execute(
+        """INSERT INTO reward_ledger (worker_id, payout_address, kind, amount, job_id, task_id, status, created_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (worker["worker_id"], address, "task", amount, data.job_id, data.task_id, "pending", _iso()),
+    )
+
+
+def get_job(job_id: str) -> Optional[dict[str, Any]]:
+    with connect() as c:
+        j = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not j:
+            return None
+        tasks = c.execute("SELECT status, COUNT(*) AS n FROM tasks WHERE job_id=? GROUP BY status", (job_id,)).fetchall()
+        return {**dict(j), "tasks_by_status": {r["status"]: r["n"] for r in tasks}}
+
+
+def list_jobs(limit: int = 100) -> list[dict[str, Any]]:
+    with connect() as c:
+        rows = c.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_workers() -> list[dict[str, Any]]:
+    now = _now()
+    with connect() as c:
+        rows = c.execute("SELECT * FROM workers ORDER BY last_seen DESC").fetchall()
+        out = []
+        for r in rows:
+            pending = c.execute(
+                "SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE worker_id=? AND status IN ('pending','prepared')",
+                (r["worker_id"],),
+            ).fetchone()["s"]
+            usage = c.execute(
+                "SELECT COALESCE(SUM(active_seconds),0) AS s FROM usage_daily WHERE worker_id=?",
+                (r["worker_id"],),
+            ).fetchone()["s"]
+            item = dict(r)
+            item.pop("api_token", None)
+            item.pop("device_id", None)
+            item.pop("device_secret_hash", None)
+            out.append({
+                **item,
+                "online": (now - float(r["last_seen"] or 0)) < ONLINE_SECONDS,
+                "pending_batch": round(float(pending or 0), 4),
+                "uptime_seconds": round(float(usage or 0), 1),
+            })
+        return out
+
+
+# ─── Rewards / payouts ──────────────────────────────────────────────
+
+def rewards(worker_id: Optional[str] = None) -> dict[str, Any]:
+    with connect() as c:
+        where = "WHERE worker_id=?" if worker_id else ""
+        args = (worker_id,) if worker_id else ()
+        rows = c.execute(
+            f"""SELECT worker_id, payout_address, kind, status, ROUND(SUM(amount),2) AS amount
+                FROM reward_ledger {where} GROUP BY worker_id, payout_address, kind, status""",
+            args,
+        ).fetchall()
+        return {"rows": [dict(r) for r in rows]}
+
+
+def _pending_uptime(c: sqlite3.Connection, worker: sqlite3.Row) -> tuple[float, float]:
+    total = c.execute(
+        "SELECT COALESCE(SUM(active_seconds),0) AS s FROM usage_daily WHERE worker_id=?",
+        (worker["worker_id"],),
+    ).fetchone()["s"]
+    delta = max(0.0, float(total or 0) - float(worker["paid_active_seconds"] or 0))
+    amount = round((delta / 3600.0) * REWARD_UPTIME_PER_HOUR, 4)
+    return delta, amount
+
+
+def prepare_payouts() -> dict[str, Any]:
+    batch_id = uuid.uuid4().hex[:12]
+    now = _iso()
+    payments: dict[str, dict[str, Any]] = {}
+    with connect() as c:
+        workers = c.execute("SELECT * FROM workers WHERE payout_address IS NOT NULL AND payout_address != ''").fetchall()
+        for w in workers:
+            delta, uptime_amount = _pending_uptime(c, w)
+            consumed = delta
+            if uptime_amount > 0:
+                today_total = c.execute(
+                    "SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE worker_id=? AND substr(created_at,1,10)=?",
+                    (w["worker_id"], _today()),
+                ).fetchone()["s"]
+                remaining_cap = max(0.0, DAILY_CAP - float(today_total or 0))
+                # BATCH has 2 decimals. Floor so we never accrue a fraction the
+                # chain cannot represent, and only consume the seconds paid for.
+                paid_amount = math.floor(min(uptime_amount, remaining_cap) * 100 + 1e-9) / 100
+                consumed = delta * (paid_amount / uptime_amount) if uptime_amount > 0 else 0.0
+                if paid_amount > 0:
+                    c.execute(
+                        """INSERT INTO reward_ledger (worker_id, payout_address, kind, amount, status, created_at)
+                           VALUES (?,?,?,?,?,?)""",
+                        (w["worker_id"], w["payout_address"], "uptime", paid_amount, "pending", now),
+                    )
+            c.execute(
+                "UPDATE workers SET paid_active_seconds=? WHERE worker_id=?",
+                (float(w["paid_active_seconds"] or 0) + consumed, w["worker_id"]),
+            )
+
+        pending = c.execute(
+            "SELECT * FROM reward_ledger WHERE status='pending' AND payout_address IS NOT NULL AND payout_address != ''"
+        ).fetchall()
+        for r in pending:
+            addr = r["payout_address"]
+            p = payments.setdefault(addr, {"address": addr, "amount": 0.0, "workers": []})
+            p["amount"] = round(p["amount"] + float(r["amount"]), 4)
+            if r["worker_id"] not in p["workers"]:
+                p["workers"].append(r["worker_id"])
+            c.execute("UPDATE reward_ledger SET status='prepared', payout_id=? WHERE id=?", (batch_id, r["id"]))
+
+        total = round(sum(p["amount"] for p in payments.values()), 4)
+        c.execute(
+            "INSERT INTO payouts (payout_id, created_at, total, count, status) VALUES (?,?,?,?,?)",
+            (batch_id, now, total, len(payments), "prepared"),
+        )
+        c.commit()
+    return {"batch_id": batch_id, "total": total, "count": len(payments), "payments": list(payments.values())}
+
+
+def confirm_payout(data: PayoutConfirmIn) -> dict[str, Any]:
+    with connect() as c:
+        c.execute(
+            "UPDATE reward_ledger SET status='paid', tx_hash=? WHERE payout_id=? AND status='prepared'",
+            (data.tx_hash, data.batch_id),
+        )
+        c.execute("UPDATE payouts SET status='paid', tx_hash=? WHERE payout_id=?", (data.tx_hash, data.batch_id))
+        c.commit()
+    return {"ok": True, "batch_id": data.batch_id, "tx_hash": data.tx_hash}
+
+
+def list_payouts(limit: int = 100) -> list[dict[str, Any]]:
+    with connect() as c:
+        rows = c.execute("SELECT * FROM payouts ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def summary() -> dict[str, Any]:
+    now = _now()
+    with connect() as c:
+        workers = c.execute("SELECT COUNT(*) AS n FROM workers").fetchone()["n"]
+        online = c.execute("SELECT COUNT(*) AS n FROM workers WHERE last_seen > ?", (now - ONLINE_SECONDS,)).fetchone()["n"]
+        jobs = c.execute("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state").fetchall()
+        tasks = c.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
+        pending = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE status IN ('pending','prepared')").fetchone()["s"]
+        paid = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE status='paid'").fetchone()["s"]
+        uptime = c.execute("SELECT COALESCE(SUM(active_seconds),0) AS s FROM usage_daily").fetchone()["s"]
+        return {
+            "workers": workers,
+            "online": online,
+            "jobs_by_state": {r["state"]: r["n"] for r in jobs},
+            "tasks_by_status": {r["status"]: r["n"] for r in tasks},
+            "pending_batch": round(float(pending or 0), 4),
+            "paid_batch": round(float(paid or 0), 4),
+            "uptime_seconds": round(float(uptime or 0), 1),
+            "asset_id": ASSET_ID or None,
+            "treasury_address": TREASURY_ADDRESS or None,
+            "reward_uptime_per_hour": REWARD_UPTIME_PER_HOUR,
+            "reward_task": REWARD_TASK,
+            "daily_cap": DAILY_CAP,
+        }
+
+
+# ─── FastAPI routes ────────────────────────────────────────────────
+
+def _admin(request: Request) -> None:
+    if not ADMIN_TOKEN:
+        raise HTTPException(status_code=503, detail="Admin token is not configured on the tracker")
+    token = request.headers.get("x-admin-token") or request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(token, ADMIN_TOKEN):
+        raise HTTPException(status_code=401, detail="Admin token required")
+
+
+def register_routes(app: FastAPI) -> None:
+    static_dir = Path(__file__).parent / "static"
+    if static_dir.exists():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    downloads_dir = Path("/opt/batchdaddy/downloads")
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    app.mount("/downloads", StaticFiles(directory=str(downloads_dir)), name="downloads")
+
+    @app.get("/")
+    def dashboard():
+        index = static_dir / "index.html"
+        if index.exists():
+            return FileResponse(str(index))
+        return JSONResponse({"service": "batchdaddy-tracker", "docs": "/docs"})
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "service": "batchdaddy-tracker", "asset_id": ASSET_ID or None, "time": _iso()}
+
+    @app.post("/api/worker/register")
+    def api_register(data: RegisterIn):
+        try:
+            return register_worker(data)
+        except PermissionError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/worker/heartbeat")
+    def api_heartbeat(data: HeartbeatIn):
+        try:
+            return heartbeat(data)
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @app.post("/api/worker/next-task")
+    def api_next_task(data: NextTaskIn):
+        try:
+            return next_task(data.worker_id, data.token) or JSONResponse({"task": None})
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @app.post("/api/worker/result")
+    def api_result(data: ResultIn):
+        try:
+            return complete_task(data)
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/jobs")
+    def api_create_job(request: Request, data: JobIn):
+        _admin(request)
+        return create_job(data)
+
+    @app.get("/api/jobs")
+    def api_jobs():
+        return {"jobs": list_jobs()}
+
+    @app.get("/api/jobs/{job_id}")
+    def api_job(job_id: str):
+        j = get_job(job_id)
+        if not j:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return j
+
+    @app.get("/api/workers")
+    def api_workers():
+        return {"workers": list_workers()}
+
+    @app.get("/api/workers/{worker_id}")
+    def api_worker(worker_id: str):
+        for w in list_workers():
+            if w["worker_id"] == worker_id:
+                return w
+        raise HTTPException(status_code=404, detail="Worker not found")
+
+    @app.get("/api/tracker/summary")
+    def api_summary():
+        return summary()
+
+    @app.get("/api/tracker/rewards")
+    def api_rewards(worker_id: Optional[str] = None):
+        return rewards(worker_id)
+
+    @app.get("/api/tracker/payouts")
+    def api_payouts():
+        return {"payouts": list_payouts()}
+
+    @app.post("/api/tracker/payouts/{batch_id}/cancel")
+    def api_cancel_payout(request: Request, batch_id: str):
+        _admin(request)
+        with connect() as c:
+            payout = c.execute("SELECT * FROM payouts WHERE payout_id=?", (batch_id,)).fetchone()
+            if not payout:
+                raise HTTPException(status_code=404, detail="Payout batch not found")
+            if payout["status"] != "prepared":
+                raise HTTPException(status_code=400, detail="Only a prepared batch can be cancelled")
+            c.execute(
+                "UPDATE reward_ledger SET status='pending', payout_id=NULL WHERE payout_id=? AND status='prepared'",
+                (batch_id,),
+            )
+            c.execute("UPDATE payouts SET status='cancelled' WHERE payout_id=?", (batch_id,))
+            c.commit()
+        return {"ok": True, "batch_id": batch_id, "status": "cancelled"}
+
+    @app.get("/api/tracker/payouts/{batch_id}")
+    def api_payout(batch_id: str):
+        with connect() as c:
+            payout = c.execute("SELECT * FROM payouts WHERE payout_id=?", (batch_id,)).fetchone()
+            if not payout:
+                raise HTTPException(status_code=404, detail="Payout batch not found")
+            rows = c.execute(
+                "SELECT worker_id, payout_address, kind, amount FROM reward_ledger WHERE payout_id=?",
+                (batch_id,),
+            ).fetchall()
+            payments = {}
+            for r in rows:
+                p = payments.setdefault(r["payout_address"], {"address": r["payout_address"], "amount": 0.0, "workers": []})
+                p["amount"] = round(p["amount"] + float(r["amount"]), 4)
+                if r["worker_id"] not in p["workers"]:
+                    p["workers"].append(r["worker_id"])
+            return {"payout": dict(payout), "payments": list(payments.values())}
+
+    @app.post("/api/tracker/payouts/prepare")
+    def api_prepare(request: Request):
+        _admin(request)
+        return prepare_payouts()
+
+    @app.post("/api/tracker/payouts/confirm")
+    def api_confirm(request: Request, data: PayoutConfirmIn):
+        _admin(request)
+        return confirm_payout(data)
+
+    company.register_routes(app, connect, _admin)

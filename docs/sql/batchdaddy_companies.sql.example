@@ -1,0 +1,53 @@
+-- BatchDaddy multi-tenant company coins — additive SQLite migration.
+-- Apply to /opt/batchdaddy/tracker.db after backing it up.
+-- The default `batchdaddy` row keeps the existing BATCH pool working.
+
+BEGIN;
+
+CREATE TABLE IF NOT EXISTS companies (
+  company_id       TEXT PRIMARY KEY,
+  slug             TEXT UNIQUE NOT NULL,
+  name             TEXT NOT NULL,
+  asset_id         INTEGER NOT NULL,
+  coin_symbol      TEXT,
+  coin_decimals    INTEGER NOT NULL DEFAULT 2,
+  treasury_address TEXT NOT NULL,
+  reward_task      REAL NOT NULL DEFAULT 0.1,
+  daily_cap        REAL NOT NULL DEFAULT 50,
+  status           TEXT NOT NULL DEFAULT 'pending',
+  admin_token_hash TEXT NOT NULL,
+  verified_at      REAL,
+  created_at       REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS company_members (
+  company_id     TEXT NOT NULL,
+  worker_id      TEXT NOT NULL,
+  payout_address TEXT NOT NULL,
+  joined_at      REAL NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'active',
+  PRIMARY KEY (company_id, worker_id)
+);
+
+ALTER TABLE jobs ADD COLUMN company_id TEXT;
+ALTER TABLE jobs ADD COLUMN reward_asset_id INTEGER;
+ALTER TABLE reward_ledger ADD COLUMN company_id TEXT;
+ALTER TABLE reward_ledger ADD COLUMN asset_id INTEGER;
+ALTER TABLE payouts ADD COLUMN company_id TEXT;
+ALTER TABLE payouts ADD COLUMN asset_id INTEGER;
+ALTER TABLE payouts ADD COLUMN signed_by TEXT;
+
+-- Seed the platform BATCH pool. Replace the values with the live env values
+-- before running if they differ.
+INSERT OR IGNORE INTO companies
+  (company_id, slug, name, asset_id, coin_symbol, coin_decimals,
+   treasury_address, reward_task, daily_cap, status, admin_token_hash, verified_at, created_at)
+VALUES
+  ('batchdaddy', 'batchdaddy', 'BatchDaddy', 1023, 'BATCH', 2,
+   '', 0.1, 50, 'active', '', strftime('%s','now'), strftime('%s','now'));
+
+UPDATE jobs SET company_id = 'batchdaddy' WHERE company_id IS NULL;
+UPDATE reward_ledger SET company_id = 'batchdaddy' WHERE company_id IS NULL;
+UPDATE payouts SET company_id = 'batchdaddy' WHERE company_id IS NULL;
+
+COMMIT;

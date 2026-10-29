@@ -1,0 +1,18 @@
+[Unit]
+Description=BatchDaddy Cloud Relay + Tracker
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/batch-daddy
+UMask=0077
+EnvironmentFile=/etc/batchdaddy/batchdaddy.env
+ExecStart=/root/batch-daddy/venv/bin/python /root/batch-daddy/cloud/main.py
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/batchdaddy-cloud.log
+StandardError=append:/var/log/batchdaddy-cloud.log
+
+[Install]
+WantedBy=multi-user.target

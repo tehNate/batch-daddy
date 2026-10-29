@@ -1,0 +1,287 @@
+# BatchDaddy API
+
+Base URL: `https://batch.cocoio.cc` (beta: HTTP is redirected to HTTPS once the
+certificate is installed).
+
+All request and response bodies are JSON. Errors use FastAPI's shape:
+
+```json
+{ "detail": "human-readable message" }
+```
+
+## Authentication
+
+| Scope | Header / field | Used by |
+|---|---|---|
+| Platform admin | `X-Admin-Token: <BATCHDADDY_ADMIN_TOKEN>` | Create company, create platform job, platform payout prepare/cancel/confirm |
+| Company | `Authorization: Bearer <company admin token>` | Company payout prepare/confirm |
+| Worker | `token` field in the JSON body | Heartbeat, next-task, result |
+
+The company admin token is returned **once** by `POST /api/companies`. The
+tracker stores only its SHA-256.
+
+## Worker endpoints
+
+### `POST /api/worker/register`
+
+Creates or refreshes this install's worker. Re-registering the same
+`device_id` requires the same `device_secret`; a mismatch returns `409`.
+
+```json
+{
+  "device_id": "android-...",
+  "device_secret": "...",
+  "device_name": "Google Pixel 8",
+  "npu": {
+    "chipset": "tensor",
+    "vendor": "google",
+    "driver": "NNAPI",
+    "api_level": "NNAPI 5",
+    "compute_units": 4,
+    "max_memory_mb": 2048,
+    "supported_ops": ["ADD", "MUL", "CONV_2D"]
+  },
+  "battery_pct": 82,
+  "charging": true,
+  "android_version": "15",
+  "payout_address": "5..."
+}
+```
+
+Response:
+
+```json
+{
+  "worker_id": "a1b2c3d4",
+  "api_token": "...",
+  "heartbeat_interval_s": 30,
+  "payout_address": "5...",
+  "asset_id": "1023"
+}
+```
+
+`payout_address` is optional but required before rewards can accrue. It must be
+a valid SS58 address with prefix 42.
+
+### `POST /api/worker/heartbeat`
+
+```json
+{
+  "worker_id": "a1b2c3d4",
+  "token": "...",
+  "battery_pct": 82,
+  "charging": true,
+  "cpu_load": 0.1,
+  "npu_load": 0.0,
+  "memory_used_mb": 512,
+  "status": "IDLE"
+}
+```
+
+Response: `{ "acknowledged": true, "backoff_s": 30 }`.
+
+Heartbeat deltas are capped at 300 seconds so a sleeping phone cannot claim days
+of uptime at once.
+
+### `POST /api/worker/next-task`
+
+```json
+{ "worker_id": "a1b2c3d4", "token": "...", "max_tasks": 1 }
+```
+
+Response when a task is available:
+
+```json
+{
+  "task": {
+    "job_id": "abc123",
+    "task_id": "abc123-0",
+    "payload_b64": "...",
+    "input_b64": "...",
+    "timeout_s": 300
+  }
+}
+```
+
+Response when idle: `{ "task": null }`.
+
+The claim is atomic. A worker only sees the platform pool and companies it has
+joined.
+
+### `POST /api/worker/result`
+
+```json
+{
+  "worker_id": "a1b2c3d4",
+  "token": "...",
+  "job_id": "abc123",
+  "task_id": "abc123-0",
+  "data_b64": "...",
+  "compute_time_ms": 42.5,
+  "error": ""
+}
+```
+
+Response: `{ "received": true, "job_complete": false }`.
+
+An `error` marks the task `FAILED`. A successful result accrues the task reward
+for the job's company (or the platform BATCH pool).
+
+## Public read endpoints
+
+| Method | Path | Returns |
+|---|---|---|
+| `GET` | `/api/health` | Service status, asset ID, time |
+| `GET` | `/api/tracker/summary` | Workers, online, jobs/tasks by state, pending/paid BATCH, uptime, rates |
+| `GET` | `/api/workers` | Worker list without tokens/device IDs; includes NPU profile, battery, payout, pending |
+| `GET` | `/api/workers/{worker_id}` | One worker with the same redactions |
+| `GET` | `/api/jobs` | Job list |
+| `GET` | `/api/jobs/{job_id}` | One job and its tasks |
+| `GET` | `/api/tracker/rewards` | Reward ledger grouped by worker/address/kind/status |
+| `GET` | `/api/tracker/payouts` | Payout batches |
+| `GET` | `/api/tracker/payouts/{batch_id}` | One batch and per-address payments |
+
+Example:
+
+```bash
+curl -sS https://batch.cocoio.cc/api/tracker/summary
+```
+
+## Admin job endpoints
+
+### `POST /api/jobs`
+
+```json
+{
+  "job_name": "demo",
+  "job_type": "TENSOR_MATMUL",
+  "company_slug": "acme",
+  "target_workers": 1,
+  "priority": 50,
+  "payload_b64": "",
+  "input_b64": "",
+  "submitter": "ops"
+}
+```
+
+`company_slug` is optional; omit it for the platform BATCH pool. The response
+contains `job_id`, `accepted`, `estimated_workers`, and `total_tasks`.
+
+### Platform payout routes
+
+| Method | Path | Auth |
+|---|---|---|
+| `POST` | `/api/tracker/payouts/prepare` | Admin |
+| `POST` | `/api/tracker/payouts/{batch_id}/cancel` | Admin |
+| `POST` | `/api/tracker/payouts/confirm` | Admin |
+
+The platform payout script is `chain/batchdaddy-payout.js`.
+
+## Company endpoints
+
+### `POST /api/companies` (admin)
+
+```json
+{
+  "name": "Acme Compute",
+  "slug": "acme",
+  "asset_id": 1200,
+  "treasury_address": "5...",
+  "coin_symbol": "ACME",
+  "coin_decimals": 2,
+  "reward_task": 0.5,
+  "daily_cap": 10
+}
+```
+
+Response:
+
+```json
+{
+  "company": {
+    "company_id": "…",
+    "slug": "acme",
+    "name": "Acme Compute",
+    "asset_id": 1200,
+    "treasury_address": "5...",
+    "status": "active"
+  },
+  "admin_token": "…"
+}
+```
+
+`admin_token` is shown once. Store it in the company's secret manager.
+
+### `GET /api/companies`
+
+Returns `{ "companies": [...] }`. The admin token hash is never included.
+
+### `GET /api/companies/{slug}`
+
+Returns one company without the token hash.
+
+### `GET /api/companies/{slug}/summary`
+
+Returns the company, active worker count, jobs by state, and pending/paid
+company-coin totals.
+
+### `POST /api/companies/{slug}/join`
+
+A worker opts into a company pool:
+
+```json
+{
+  "worker_id": "a1b2c3d4",
+  "token": "...",
+  "payout_address": "5..."
+}
+```
+
+The worker token must match. The payout address is validated as SS58. The
+membership is idempotent.
+
+### `POST /api/companies/{slug}/payouts/prepare` (company bearer token)
+
+Creates a `prepared` batch and returns one payment per payout address:
+
+```json
+{
+  "batch_id": "…",
+  "asset_id": 1200,
+  "coin_decimals": 2,
+  "total": 1.5,
+  "count": 1,
+  "payments": [
+    { "address": "5...", "amount": 1.5, "workers": ["a1b2c3d4"] }
+  ]
+}
+```
+
+No transaction is signed by the tracker.
+
+### `POST /api/companies/{slug}/payouts/{batch_id}/confirm` (company bearer token)
+
+```json
+{
+  "tx_hash": "0x...",
+  "signed_by": "5...",
+  "results": [
+    { "address": "5...", "tx_hash": "0x..." }
+  ]
+}
+```
+
+Marks the batch `paid`, stores the receipt, and makes the operation idempotent.
+
+## Worker protocol summary for NPU King
+
+1. `POST /api/worker/register` → save `worker_id`, `api_token`.
+2. If a company slug is configured, `POST /api/companies/{slug}/join`.
+3. Loop: `POST /api/worker/heartbeat` every 30 s.
+4. `POST /api/worker/next-task` every 5 s.
+5. Execute the task.
+6. `POST /api/worker/result`.
+7. Repeat. Re-register on `403`/`404`; rotate the device identity on `409`.
+
+The NPU King app implements this flow in
+`app/src/main/java/com/batchdaddy/worker/WorkerService.kt`.
