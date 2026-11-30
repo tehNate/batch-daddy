@@ -76,22 +76,36 @@ python3 /root/batchdaddy/desktop/bdcli/main.py results <job_id> \
 
 ## 4. Pay the workers
 
-Dry run:
+Prepare the batch first (this marks the company rewards `prepared`):
+
+```bash
+export COMPANY_TOKEN="$(grep '^COMPANY_TOKEN=' /etc/coco/batchdaddy-mainnet.env | cut -d= -f2-)"
+python3 /root/batchdaddy/desktop/bdcli/main.py prepare-payout \
+  --company batchdaddy-mainnet --company-token "$COMPANY_TOKEN"
+# note the batch_id from the output
+```
+
+Dry run with the prepared batch (no chain transactions):
 
 ```bash
 set -a; . /etc/coco/batchdaddy-mainnet.env; set +a
 export COCO_RPC="$BATCH_CHAIN_WS" ASSET_ID="$BATCH_ASSET_ID" \
   ASSET_DECIMALS="$BATCH_DECIMALS" COMPANY_SLUG="$COMPANY_SLUG" \
   COMPANY_TOKEN="$COMPANY_TOKEN" COMPANY_SEED_FILE="$BATCH_TREASURY_SEED_FILE" \
-  FUNDER_SEED_FILE="$BATCH_FEES_SEED_FILE" NETWORK=mainnet CONFIRM=0
+  FUNDER_SEED_FILE="$BATCH_FEES_SEED_FILE" NETWORK=mainnet
+export BATCH_ID=<batch_id> CONFIRM=0
 node /root/batchdaddy/chain/company-payout-agent.js
 ```
 
 Pay:
 
 ```bash
-CONFIRM=1 node /root/batchdaddy/chain/company-payout-agent.js
+BATCH_ID=<batch_id> CONFIRM=1 node /root/batchdaddy/chain/company-payout-agent.js
 ```
+
+> Running the agent without `BATCH_ID` calls `prepare` itself. That is fine for
+> a first run, but a "dry run" should use `BATCH_ID` so it does not prepare a
+> second time.
 
 The agent:
 
