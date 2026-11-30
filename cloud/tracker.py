@@ -451,7 +451,7 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
         company_ids = company.worker_company_ids(c, worker_id)
         placeholders = ','.join('?' for _ in company_ids)
         task = c.execute(
-            f"""SELECT t.* FROM tasks t JOIN jobs j ON j.job_id = t.job_id
+            f"""SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id = t.job_id
                 WHERE t.status='PENDING'
                   AND (j.company_id IS NULL OR j.company_id IN ({placeholders}))
                 ORDER BY t.priority DESC, t.rowid ASC LIMIT 1""",
@@ -469,6 +469,7 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
         return {
             "job_id": task["job_id"],
             "task_id": task["task_id"],
+            "job_type": task["job_type"] or "",
             "payload_b64": task["payload_b64"] or "",
             "input_b64": task["input_b64"] or "",
             "timeout_s": task["timeout_s"],
@@ -828,8 +829,18 @@ def summary() -> dict[str, Any]:
         online = c.execute("SELECT COUNT(*) AS n FROM workers WHERE last_seen > ?", (now - ONLINE_SECONDS,)).fetchone()["n"]
         jobs = c.execute("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state").fetchall()
         tasks = c.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
-        pending = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE status IN ('pending','prepared')").fetchone()["s"]
-        paid = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE status='paid'").fetchone()["s"]
+        # The top-level cards are the platform BATCH pool only; company coins
+        # are reported per company so dev BATCH and mainnet BATCH never mix.
+        pending = c.execute(
+            "SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger "
+            "WHERE status IN ('pending','prepared') AND (company_id IS NULL OR company_id=?)",
+            (company.DEFAULT_COMPANY,),
+        ).fetchone()["s"]
+        paid = c.execute(
+            "SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger "
+            "WHERE status='paid' AND (company_id IS NULL OR company_id=?)",
+            (company.DEFAULT_COMPANY,),
+        ).fetchone()["s"]
         uptime = c.execute("SELECT COALESCE(SUM(active_seconds),0) AS s FROM usage_daily").fetchone()["s"]
         return {
             "workers": workers,

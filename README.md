@@ -7,9 +7,11 @@ tracks usage, accrues rewards in the company's own CoCo sub-coin, and prepares
 payout batches that the company signs itself. The tracker never holds treasury
 keys.
 
-> **Status:** beta on the CoCo dev chain. The platform reward token `BATCH` is a
-> dev-chain test asset (#1023). Real NPU inference is not part of the tracker;
-> the Android worker is [NPU King](https://github.com/tehNate/npu-king).
+> **Status:** tracker 0.4.0. The platform BATCH pool remains dev asset #1023;
+> the real **mainnet BATCH** is asset #1011 (Nov 30 2026) with the
+> `batchdaddy-mainnet` company. Tasks now store results, `MATMUL_I32` is
+> verified server-side, and payouts record per-recipient tx/block receipts.
+> The Android worker is [NPU King](https://github.com/tehNate/npu-king).
 
 ## What it does
 
@@ -139,6 +141,19 @@ isolated: a worker that has not joined a company cannot claim its tasks.
 On-chain asset verification (metadata, decimals, issuer) before a company goes
 active is the next hardening step. The API contract and schema are in
 [`docs/COMPANY_COINS.md`](docs/COMPANY_COINS.md).
+
+### Mainnet BATCH
+
+The real mainnet BATCH is **asset #1011** (`Batch`, 2 decimals,
+100,000,000.00 supply), administered by the BatchDaddy wallet
+`5E5MFHdZmHnPRVHikgn5Ne2gK7fb1jR4aqRPNTWMsRDERQ8B`. The tracker tenant is
+`batchdaddy-mainnet`. The platform dev pool remains asset #1023.
+
+The company payout agent signs mainnet asset transfers with
+`COMPANY_SEED_FILE`, funds recipient COCO deposits from `FUNDER_SEED_FILE`,
+records per-recipient tx/block receipts, and refuses non-mainnet RPCs when
+`NETWORK=mainnet`. See the CoCo repo's `docs/MAINNET_BATCH.md` for wallets,
+tx hashes, custody, and the tax ledger.
 
 ## Security model
 

@@ -96,6 +96,7 @@ Response when a task is available:
   "task": {
     "job_id": "abc123",
     "task_id": "abc123-0",
+    "job_type": "MATMUL_I32",
     "payload_b64": "...",
     "input_b64": "...",
     "timeout_s": 300
@@ -122,10 +123,53 @@ joined.
 }
 ```
 
-Response: `{ "received": true, "job_complete": false }`.
+Response:
+
+```json
+{
+  "received": true,
+  "job_complete": false,
+  "verified": true,
+  "result_sha256": "85fcdc…",
+  "verification_error": null
+}
+```
 
 An `error` marks the task `FAILED`. A successful result accrues the task reward
-for the job's company (or the platform BATCH pool).
+for the job's company (or the platform BATCH pool). For `MATMUL_I32`, a result
+whose `sha256` does not match the server's known-answer computation marks the
+task `FAILED` and accrues no reward.
+
+### Job types
+
+| Type | Payload | Result |
+|---|---|---|
+| `MATMUL_I32` | JSON `{m,n,k,seed}` | JSON `{sha256,m,n,k,compute_ms}`; server verifies |
+| `INFERENCE` | JSON `{model,image,expected_top1}` | JSON `{top1,delegate,latency_ms,...}`; server checks `top1` if expected |
+| `CUSTOM_BINARY` / legacy | arbitrary base64 | arbitrary; stored, not verified |
+
+Results are capped at `BATCH_MAX_RESULT_BYTES` (default 4 MiB).
+
+#### `MATMUL_I32` algorithm
+
+- PRNG `xorshift32`: `x = seed & 0xffffffff` (0 becomes `0x12345678`); each
+  step `x ^= (x << 13) & 0xffffffff; x ^= x >> 17; x ^= (x << 5) & 0xffffffff;
+  x &= 0xffffffff`.
+- Generate `A` row-major `m*k`, then `B` row-major `k*n`.
+- Treat each 32-bit value as signed Int32 for arithmetic; `C[i][j] =
+  sum(A[i][p]*B[p][j])` with Int32 wraparound.
+- Serialize `C` row-major as **unsigned 32-bit little-endian** and SHA-256 it.
+- Known vector: `m=n=k=8`, `seed=1234` →
+  `85fcdc39515470ab8c0a78718344741e7b2f0a4ce99a365931fa1c5f51fe3bb3`.
+
+Admin result endpoints:
+
+| Method | Path | Returns |
+|---|---|---|
+| `GET` | `/api/jobs/{job_id}/results?include_data=1` | Task result metadata (and base64 data if requested) |
+| `GET` | `/api/tasks/{task_id}/result?include_data=1` | One task result |
+
+Both require `X-Admin-Token`.
 
 ## Public read endpoints
 
