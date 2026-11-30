@@ -89,12 +89,18 @@ async function send(api, tx, signer, nonce, label) {
   });
 }
 
+function pairFromSeed(seed, type) {
+  const keyring = new Keyring({ type, ss58Format: 42 });
+  const value = seed.trim();
+  return value.includes(' ') ? keyring.addFromMnemonic(value) : keyring.addFromUri(value);
+}
+
 async function main() {
   await cryptoWaitReady();
   const seed = fs.readFileSync(SEED_FILE, 'utf8').trim();
-  const pair = new Keyring({ type: KEY_TYPE, ss58Format: 42 }).addFromUri(seed.includes(' ') ? seed : seed);
+  const pair = pairFromSeed(seed, KEY_TYPE);
   const funder = FUNDER_SEED_FILE
-    ? new Keyring({ type: FUNDER_KEY_TYPE, ss58Format: 42 }).addFromUri(fs.readFileSync(FUNDER_SEED_FILE, 'utf8').trim())
+    ? pairFromSeed(fs.readFileSync(FUNDER_SEED_FILE, 'utf8').trim(), FUNDER_KEY_TYPE)
     : null;
 
   const api = await ApiPromise.create({ provider: new WsProvider(RPC, 15000), noInitWarn: true });
