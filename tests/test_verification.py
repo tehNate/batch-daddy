@@ -62,6 +62,7 @@ def test_matmul_task_verifies_and_rewards():
         job_name="kat", job_type="MATMUL_I32", payload_b64=payload, target_workers=1,
     ))
     task = tracker.next_task(wid, token)
+    assert task["job_type"] == "MATMUL_I32"
     expected = tracker._matmul_i32_hash({"m": 8, "n": 8, "k": 8, "seed": 1234})[0]
     result = tracker.complete_task(ResultIn(
         worker_id=wid, token=token, job_id=task["job_id"], task_id=task["task_id"],
