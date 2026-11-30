@@ -49,7 +49,7 @@ separate releases; neither owns the other's keys.
 |---|---|---|
 | Tracker / marketplace | Python, FastAPI, SQLite | Companies, workers, jobs, rewards, payouts, dashboard |
 | gRPC relay | Python, grpcio | Optional legacy/streaming worker transport on `:50051` |
-| Desktop CLI | Python, Click | Submit jobs and inspect the fleet (`bdcli`) |
+| Desktop CLI | Python, stdlib argparse | Submit jobs, inspect results and payouts over REST (`bdcli`) |
 | Company payout agent | Node.js, Polkadot.js | Signs company-coin transfers with the company's key and confirms the batch |
 | Platform payout script | Node.js, Polkadot.js | Pays the platform BATCH pool from its treasury |
 | NPU King | Kotlin, Jetpack Compose | Android worker: NPU detection, heartbeat, tasks, results |
@@ -107,6 +107,16 @@ curl -sS -X POST http://127.0.0.1:8001/api/jobs \
 ```
 
 A worker must join the company pool before it can receive that company's jobs.
+
+Or use the REST CLI:
+
+```bash
+python3 desktop/bdcli/main.py kat \
+  --m 8 --n 8 --k 8 --seed 1234 \
+  --company batchdaddy-mainnet --workers 1 --wait
+python3 desktop/bdcli/main.py results <job_id> \
+  --admin-token "$BATCHDADDY_ADMIN_TOKEN"
+```
 
 ### Prepare and pay a company batch
 
