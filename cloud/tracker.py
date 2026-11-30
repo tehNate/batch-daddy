@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import math
 import os
 import re
@@ -39,6 +40,8 @@ REWARD_UPTIME_PER_HOUR = float(os.environ.get("BATCH_REWARD_UPTIME_PER_HOUR", "1
 REWARD_TASK = float(os.environ.get("BATCH_REWARD_TASK", "0.1"))
 DAILY_CAP = float(os.environ.get("BATCH_DAILY_CAP", "50"))
 ONLINE_SECONDS = int(os.environ.get("BATCHDADDY_ONLINE_SECONDS", "120"))
+MAX_RESULT_BYTES = int(os.environ.get("BATCH_MAX_RESULT_BYTES", str(4 * 1024 * 1024)))
+REQUIRE_VERIFIED = os.environ.get("BATCH_REQUIRE_VERIFIED", "false").lower() in ("1", "true", "yes", "on")
 
 B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -168,11 +171,32 @@ def init_db() -> None:
               key TEXT PRIMARY KEY,
               value TEXT
             );
+            CREATE TABLE IF NOT EXISTS payout_items (
+              payout_id TEXT NOT NULL,
+              address TEXT NOT NULL,
+              amount REAL NOT NULL,
+              status TEXT NOT NULL DEFAULT 'prepared',
+              tx_hash TEXT,
+              block TEXT,
+              error TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (payout_id, address)
+            );
             """
         )
         cols = [r[1] for r in c.execute("PRAGMA table_info(workers)").fetchall()]
         if "device_secret_hash" not in cols:
             c.execute("ALTER TABLE workers ADD COLUMN device_secret_hash TEXT DEFAULT ''")
+        task_cols = [r[1] for r in c.execute("PRAGMA table_info(tasks)").fetchall()]
+        for col, ddl in [
+            ("result_b64", "TEXT"),
+            ("result_sha256", "TEXT"),
+            ("result_bytes", "INTEGER DEFAULT 0"),
+            ("verified", "INTEGER DEFAULT 0"),
+            ("verification_error", "TEXT"),
+        ]:
+            if col not in task_cols:
+                c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
         c.commit()
     company.ensure_schema(c)
 
@@ -452,23 +476,127 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
         }
 
 
+def _xorshift32(seed: int):
+    x = int(seed) & 0xFFFFFFFF
+    if x == 0:
+        x = 0x12345678
+    while True:
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFFFFFF
+        x &= 0xFFFFFFFF
+        yield x
+
+
+def _signed32(v: int) -> int:
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _matmul_i32_hash(payload: dict) -> tuple[str, int, int, int]:
+    m, n, k = int(payload["m"]), int(payload["n"]), int(payload["k"])
+    seed = int(payload.get("seed", 1))
+    if not (1 <= m <= 192 and 1 <= n <= 192 and 1 <= k <= 192):
+        raise ValueError("matmul dimensions must be 1..192")
+    if m * n > 65536:
+        raise ValueError("matmul output too large")
+    gen = _xorshift32(seed)
+    a = [_signed32(next(gen)) for _ in range(m * k)]
+    b = [_signed32(next(gen)) for _ in range(k * n)]
+    out = [0] * (m * n)
+    for i in range(m):
+        for p in range(k):
+            av = a[i * k + p]
+            if av == 0:
+                continue
+            base = p * n
+            for j in range(n):
+                out[i * n + j] = (out[i * n + j] + av * b[base + j]) & 0xFFFFFFFF
+    raw = b"".join(v.to_bytes(4, "little") for v in out)
+    return hashlib.sha256(raw).hexdigest(), m, n, k
+
+
+def _decode_result(data_b64: str) -> bytes:
+    raw = base64.b64decode(data_b64 or "", validate=True)
+    if len(raw) > MAX_RESULT_BYTES:
+        raise ValueError(f"result exceeds {MAX_RESULT_BYTES} bytes")
+    return raw
+
+
+def _verify_result(job_type: str, payload_b64: str, raw: bytes) -> tuple[int, str, str]:
+    """Return (verified, result_sha256, error)."""
+    result_sha = hashlib.sha256(raw).hexdigest()
+    if job_type == "MATMUL_I32":
+        payload = json.loads(base64.b64decode(payload_b64 or ""))
+        expected, m, n, k = _matmul_i32_hash(payload)
+        result = json.loads(raw.decode("utf-8"))
+        got = str(result.get("sha256", "")).lower()
+        if got != expected:
+            return 0, got or result_sha, f"matmul hash mismatch (expected {expected})"
+        return 1, expected, ""
+    if job_type == "INFERENCE":
+        result = json.loads(raw.decode("utf-8"))
+        payload = json.loads(base64.b64decode(payload_b64 or "")) if payload_b64 else {}
+        if payload.get("expected_top1") is not None:
+            if int(result.get("top1", -1)) != int(payload["expected_top1"]):
+                return 0, result_sha, f"top1 mismatch (expected {payload['expected_top1']})"
+            return 1, result_sha, ""
+        return 0, result_sha, "no expected_top1 in payload"
+    return 0, result_sha, ""
+
+
 def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
     with connect() as c:
         row = _worker(c, data.worker_id)
         if not allow_legacy and data.token != row["api_token"]:
             raise PermissionError("Invalid worker token")
-        task = c.execute("SELECT * FROM tasks WHERE task_id=? AND job_id=?", (data.task_id, data.job_id)).fetchone()
+        task = c.execute(
+            """SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id=t.job_id
+               WHERE t.task_id=? AND t.job_id=?""",
+            (data.task_id, data.job_id),
+        ).fetchone()
         if not task:
             raise ValueError("Task not found")
         if task["status"] != "ASSIGNED" or task["assigned_worker"] != data.worker_id:
             raise ValueError("Task is not assigned to this worker")
+
         now = _now()
         ok = not data.error
+        error = data.error or None
+        result_b64 = data.data_b64 or ""
+        result_sha = ""
+        result_bytes = 0
+        verified = 0
+        verification_error = None
+        job_type = task["job_type"] or ""
+
+        if ok and result_b64:
+            try:
+                raw = _decode_result(result_b64)
+                result_bytes = len(raw)
+                verified, result_sha, verification_error = _verify_result(
+                    job_type, task["payload_b64"] or "", raw
+                )
+                if job_type in ("MATMUL_I32", "INFERENCE") and not verified:
+                    ok = False
+                    error = verification_error or "verification failed"
+                elif REQUIRE_VERIFIED and not verified:
+                    ok = False
+                    error = verification_error or "result is not verified"
+            except Exception as exc:
+                ok = False
+                error = f"result rejected: {exc}"
+                verification_error = str(exc)
+        elif ok and REQUIRE_VERIFIED and job_type in ("MATMUL_I32", "INFERENCE"):
+            ok = False
+            error = "result required for verification"
+
         c.execute(
-            """UPDATE tasks SET status=?, assigned_worker=?, completed_at=?, compute_time_ms=?, error=?
-               WHERE task_id=?""",
+            """UPDATE tasks SET status=?, assigned_worker=?, completed_at=?, compute_time_ms=?,
+               error=?, result_b64=?, result_sha256=?, result_bytes=?, verified=?,
+               verification_error=? WHERE task_id=?""",
             ("DONE" if ok else "FAILED", data.worker_id, now, data.compute_time_ms,
-             data.error or None, data.task_id),
+             error, result_b64[:MAX_RESULT_BYTES], result_sha or None, result_bytes,
+             verified if ok else 0, verification_error, data.task_id),
         )
         if ok:
             c.execute("UPDATE jobs SET completed = completed + 1 WHERE job_id=?", (data.job_id,))
@@ -478,7 +606,7 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
         if job and job["completed"] + job["failed"] >= job["total_tasks"]:
             state = "COMPLETE" if job["failed"] == 0 else "FAILED"
             c.execute("UPDATE jobs SET state=?, completed_at=? WHERE job_id=?", (state, now, data.job_id))
-        if ok:
+        if ok and (not REQUIRE_VERIFIED or verified):
             c.execute(
                 """INSERT INTO usage_daily (worker_id, date, tasks_completed, compute_ms)
                    VALUES (?,?,1,?)
@@ -489,7 +617,13 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
             )
             _accrue_task_reward(c, row, data)
         c.commit()
-    return {"received": True, "job_complete": bool(job and job["completed"] + job["failed"] >= job["total_tasks"])}
+    return {
+        "received": True,
+        "job_complete": bool(job and job["completed"] + job["failed"] >= job["total_tasks"]),
+        "verified": bool(verified and ok),
+        "result_sha256": result_sha or None,
+        "verification_error": verification_error,
+    }
 
 
 def _accrue_task_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: ResultIn) -> None:
@@ -620,6 +754,13 @@ def prepare_payouts() -> dict[str, Any]:
                 p["workers"].append(r["worker_id"])
             c.execute("UPDATE reward_ledger SET status='prepared', payout_id=? WHERE id=?", (batch_id, r["id"]))
 
+        for addr, p in payments.items():
+            c.execute(
+                """INSERT OR REPLACE INTO payout_items
+                   (payout_id, address, amount, status, updated_at)
+                   VALUES (?,?,?,?,?)""",
+                (batch_id, addr, p["amount"], "prepared", now),
+            )
         total = round(sum(p["amount"] for p in payments.values()), 4)
         c.execute(
             "INSERT INTO payouts (payout_id, created_at, total, count, status) VALUES (?,?,?,?,?)",
@@ -631,13 +772,47 @@ def prepare_payouts() -> dict[str, Any]:
 
 def confirm_payout(data: PayoutConfirmIn) -> dict[str, Any]:
     with connect() as c:
+        results = data.results or []
+        paid = 0
+        for r in results:
+            addr = str(r.get("address") or "")
+            tx = r.get("tx_hash") or data.tx_hash
+            if not addr or not tx:
+                continue
+            cur = c.execute(
+                """UPDATE payout_items SET status='paid', tx_hash=?, block=?, error=NULL, updated_at=?
+                   WHERE payout_id=? AND address=?""",
+                (tx, r.get("block"), _iso(), data.batch_id, addr),
+            )
+            paid += max(0, cur.rowcount)
+            c.execute(
+                """UPDATE reward_ledger SET status='paid', tx_hash=?
+                   WHERE payout_id=? AND payout_address=? AND status='prepared'""",
+                (tx, data.batch_id, addr),
+            )
+        if not results:
+            # Legacy single-tx confirmation: mark everything paid.
+            c.execute(
+                "UPDATE reward_ledger SET status='paid', tx_hash=? WHERE payout_id=? AND status='prepared'",
+                (data.tx_hash, data.batch_id),
+            )
+            c.execute(
+                "UPDATE payout_items SET status='paid', tx_hash=?, updated_at=? WHERE payout_id=? AND status='prepared'",
+                (data.tx_hash, _iso(), data.batch_id),
+            )
+            paid = c.execute("SELECT COUNT(*) AS n FROM payout_items WHERE payout_id=?", (data.batch_id,)).fetchone()["n"]
+        remaining = c.execute(
+            "SELECT COUNT(*) AS n FROM payout_items WHERE payout_id=? AND status='prepared'",
+            (data.batch_id,),
+        ).fetchone()["n"]
+        status = "paid" if remaining == 0 and (paid > 0 or not results) else ("partial" if paid > 0 else "prepared")
         c.execute(
-            "UPDATE reward_ledger SET status='paid', tx_hash=? WHERE payout_id=? AND status='prepared'",
-            (data.tx_hash, data.batch_id),
+            "UPDATE payouts SET status=?, tx_hash=?, results_json=? WHERE payout_id=?",
+            (status, data.tx_hash, json.dumps(results)[:100000], data.batch_id),
         )
-        c.execute("UPDATE payouts SET status='paid', tx_hash=? WHERE payout_id=?", (data.tx_hash, data.batch_id))
         c.commit()
-    return {"ok": True, "batch_id": data.batch_id, "tx_hash": data.tx_hash}
+    return {"ok": True, "batch_id": data.batch_id, "tx_hash": data.tx_hash,
+            "status": status, "paid": paid, "remaining": remaining}
 
 
 def list_payouts(limit: int = 100) -> list[dict[str, Any]]:
@@ -753,6 +928,34 @@ def register_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=404, detail="Job not found")
         return j
 
+    @app.get("/api/jobs/{job_id}/results")
+    def api_job_results(request: Request, job_id: str):
+        _admin(request)
+        include = request.query_params.get("include_data") in ("1", "true", "yes")
+        cols = ("task_id,job_id,status,assigned_worker,compute_time_ms,error,"
+                "result_sha256,result_bytes,verified,verification_error")
+        if include:
+            cols += ",result_b64"
+        with connect() as c:
+            rows = c.execute(
+                f"SELECT {cols} FROM tasks WHERE job_id=? ORDER BY task_id", (job_id,)
+            ).fetchall()
+        return {"job_id": job_id, "tasks": [dict(r) for r in rows]}
+
+    @app.get("/api/tasks/{task_id}/result")
+    def api_task_result(request: Request, task_id: str):
+        _admin(request)
+        include = request.query_params.get("include_data") in ("1", "true", "yes")
+        cols = ("task_id,job_id,status,assigned_worker,compute_time_ms,error,"
+                "result_sha256,result_bytes,verified,verification_error")
+        if include:
+            cols += ",result_b64"
+        with connect() as c:
+            row = c.execute(f"SELECT {cols} FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return dict(row)
+
     @app.get("/api/workers")
     def api_workers():
         return {"workers": list_workers()}
@@ -809,7 +1012,12 @@ def register_routes(app: FastAPI) -> None:
                 p["amount"] = round(p["amount"] + float(r["amount"]), 4)
                 if r["worker_id"] not in p["workers"]:
                     p["workers"].append(r["worker_id"])
-            return {"payout": dict(payout), "payments": list(payments.values())}
+            items = c.execute(
+                "SELECT address, amount, status, tx_hash, block, error, updated_at FROM payout_items WHERE payout_id=? ORDER BY address",
+                (batch_id,),
+            ).fetchall()
+            return {"payout": dict(payout), "payments": list(payments.values()),
+                    "items": [dict(r) for r in items]}
 
     @app.post("/api/tracker/payouts/prepare")
     def api_prepare(request: Request):

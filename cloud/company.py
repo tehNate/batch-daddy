@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import math
 import os
 import sqlite3
@@ -309,6 +310,13 @@ def prepare_payout(slug: str) -> dict[str, Any]:
             if r["worker_id"] not in p["workers"]:
                 p["workers"].append(r["worker_id"])
             c.execute("UPDATE reward_ledger SET status='prepared', payout_id=? WHERE id=?", (batch_id, r["id"]))
+        for addr, p in payments.items():
+            c.execute(
+                """INSERT OR REPLACE INTO payout_items
+                   (payout_id, address, amount, status, updated_at)
+                   VALUES (?,?,?,?,?)""",
+                (batch_id, addr, p["amount"], "prepared", now),
+            )
         total = round(sum(p["amount"] for p in payments.values()), 4)
         c.execute(
             """INSERT INTO payouts (payout_id, created_at, total, count, status, company_id, asset_id)
@@ -335,26 +343,42 @@ def confirm_payout(slug: str, batch_id: str, data: CompanyPayoutConfirmIn) -> di
             raise ValueError("Payout batch not found for this company")
         if payout["status"] == "paid":
             return {"ok": True, "batch_id": batch_id, "status": "paid", "idempotent": True}
-        if payout["status"] != "prepared":
-            raise ValueError("Only a prepared batch can be confirmed")
-        tx_by_address = {str(r.get("address")): r.get("tx_hash") for r in data.results if r.get("address")}
-        for addr, tx in tx_by_address.items():
+        if payout["status"] not in ("prepared", "partial"):
+            raise ValueError("Only a prepared or partial batch can be confirmed")
+        if not data.results:
+            raise ValueError("per-recipient results are required to confirm a company payout")
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        paid = 0
+        for r in data.results:
+            addr = str(r.get("address") or "")
+            tx = r.get("tx_hash")
+            if not addr or not tx:
+                continue
+            cur = c.execute(
+                """UPDATE payout_items SET status='paid', tx_hash=?, block=?, error=NULL, updated_at=?
+                   WHERE payout_id=? AND address=?""",
+                (tx, r.get("block"), now, batch_id, addr),
+            )
+            paid += max(0, cur.rowcount)
             c.execute(
-                "UPDATE reward_ledger SET status='paid', tx_hash=? WHERE payout_id=? AND payout_address=? AND status='prepared'",
+                """UPDATE reward_ledger SET status='paid', tx_hash=?
+                   WHERE payout_id=? AND payout_address=? AND status='prepared'""",
                 (tx, batch_id, addr),
             )
-        c.execute(
-            "UPDATE reward_ledger SET status='paid' WHERE payout_id=? AND status='prepared'",
+        remaining = c.execute(
+            "SELECT COUNT(*) AS n FROM payout_items WHERE payout_id=? AND status='prepared'",
             (batch_id,),
-        )
+        ).fetchone()["n"]
+        status = "paid" if remaining == 0 and paid > 0 else ("partial" if paid > 0 else "prepared")
         c.execute(
-            "UPDATE payouts SET status='paid', tx_hash=?, signed_by=?, results_json=? WHERE payout_id=?",
-            (data.tx_hash, data.signed_by or None,
-             __import__("json").dumps(data.results)[:100000], batch_id),
+            "UPDATE payouts SET status=?, tx_hash=?, signed_by=?, results_json=? WHERE payout_id=?",
+            (status, data.tx_hash, data.signed_by or None,
+             json.dumps(data.results)[:100000], batch_id),
         )
         c.commit()
-        return {"ok": True, "batch_id": batch_id, "status": "paid",
-                "signed_by": data.signed_by or None, "results": len(data.results)}
+        return {"ok": True, "batch_id": batch_id, "status": status,
+                "signed_by": data.signed_by or None, "results": len(data.results),
+                "paid": paid, "remaining": remaining}
 
 
 def register_routes(app, connect, admin_check) -> None:
