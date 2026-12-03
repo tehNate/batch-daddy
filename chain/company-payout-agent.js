@@ -41,7 +41,9 @@ const CONFIRM = process.env.CONFIRM === '1';
 const MAX_TOTAL_BATCH = Number(process.env.MAX_TOTAL_BATCH || '10');
 const COCO_FUND = Number(process.env.COCO_FUND_AMOUNT || '1.5');
 const COCO = 10n ** 12n;
-const RESULTS_FILE = process.env.RESULTS_FILE || `/root/backups/mainnet-wallets-20261130/payout-results-${Date.now()}.json`;
+const RESULTS_FILE =
+  process.env.RESULTS_FILE ||
+  `${process.cwd()}/payout-results-${Date.now()}.json`;
 
 if (!SLUG || !TOKEN || !ASSET_ID || !SEED_FILE) {
   console.error('COMPANY_SLUG, COMPANY_TOKEN, ASSET_ID and COMPANY_SEED_FILE are required');

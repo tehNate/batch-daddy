@@ -37,13 +37,12 @@ state.
 
 ## 3. Submit a compute job (operator)
 
-On 204:
+On the operator host, from a checkout:
 
 ```bash
-export BATCHDADDY_ADMIN_TOKEN="$(ssh root@178.105.182.110 \
-  "grep '^BATCHDADDY_ADMIN_TOKEN=' /etc/coco/batchdaddy.env | cut -d= -f2-")"
+export BATCHDADDY_ADMIN_TOKEN="<tracker admin token>"
 
-python3 /root/batchdaddy/desktop/bdcli/main.py kat \
+python3 desktop/bdcli/main.py kat \
   --m 64 --n 64 --k 64 --seed 1234 \
   --company batchdaddy-mainnet --workers 1 --wait
 ```
@@ -56,12 +55,12 @@ Other job types:
 
 ```bash
 # Custom binary / legacy
-python3 /root/batchdaddy/desktop/bdcli/main.py submit \
+python3 desktop/bdcli/main.py submit \
   --name demo --type CUSTOM_BINARY --input ./payload.bin \
   --company batchdaddy-mainnet --workers 1
 
 # TFLite/NNAPI inference (NPU King 0.5.0+)
-python3 /root/batchdaddy/desktop/bdcli/main.py submit \
+python3 desktop/bdcli/main.py submit \
   --name mobilenet --type INFERENCE \
   --payload '{"model":"mobilenet_v1_0.25_224_quant","image":"test1","expected_top1":281}' \
   --company batchdaddy-mainnet --workers 1 --wait
@@ -70,7 +69,7 @@ python3 /root/batchdaddy/desktop/bdcli/main.py submit \
 Inspect results:
 
 ```bash
-python3 /root/batchdaddy/desktop/bdcli/main.py results <job_id> \
+python3 desktop/bdcli/main.py results <job_id> \
   --admin-token "$BATCHDADDY_ADMIN_TOKEN"
 ```
 
@@ -79,8 +78,8 @@ python3 /root/batchdaddy/desktop/bdcli/main.py results <job_id> \
 Prepare the batch first (this marks the company rewards `prepared`):
 
 ```bash
-export COMPANY_TOKEN="$(grep '^COMPANY_TOKEN=' /etc/coco/batchdaddy-mainnet.env | cut -d= -f2-)"
-python3 /root/batchdaddy/desktop/bdcli/main.py prepare-payout \
+export COMPANY_TOKEN="<company admin token>"
+python3 desktop/bdcli/main.py prepare-payout \
   --company batchdaddy-mainnet --company-token "$COMPANY_TOKEN"
 # note the batch_id from the output
 ```
@@ -88,19 +87,19 @@ python3 /root/batchdaddy/desktop/bdcli/main.py prepare-payout \
 Dry run with the prepared batch (no chain transactions):
 
 ```bash
-set -a; . /etc/coco/batchdaddy-mainnet.env; set +a
+set -a; . /path/to/company-mainnet.env; set +a
 export COCO_RPC="$BATCH_CHAIN_WS" ASSET_ID="$BATCH_ASSET_ID" \
   ASSET_DECIMALS="$BATCH_DECIMALS" COMPANY_SLUG="$COMPANY_SLUG" \
   COMPANY_TOKEN="$COMPANY_TOKEN" COMPANY_SEED_FILE="$BATCH_TREASURY_SEED_FILE" \
   FUNDER_SEED_FILE="$BATCH_FEES_SEED_FILE" NETWORK=mainnet
 export BATCH_ID=<batch_id> CONFIRM=0
-node /root/batchdaddy/chain/company-payout-agent.js
+node chain/company-payout-agent.js
 ```
 
 Pay:
 
 ```bash
-BATCH_ID=<batch_id> CONFIRM=1 node /root/batchdaddy/chain/company-payout-agent.js
+BATCH_ID=<batch_id> CONFIRM=1 node chain/company-payout-agent.js
 ```
 
 > Running the agent without `BATCH_ID` calls `prepare` itself. That is fine for
