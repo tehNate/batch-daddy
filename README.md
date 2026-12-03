@@ -7,11 +7,13 @@ tracks usage, accrues rewards in the company's own CoCo sub-coin, and prepares
 payout batches that the company signs itself. The tracker never holds treasury
 keys.
 
-> **Status:** tracker 0.4.0. The platform BATCH pool remains dev asset #1023;
+> **Status:** tracker 0.4.1. The platform BATCH pool remains dev asset #1023;
 > the real **mainnet BATCH** is asset #1011 (Nov 30 2026) with the
-> `batchdaddy-mainnet` company. Tasks now store results, `MATMUL_I32` is
-> verified server-side, and payouts record per-recipient tx/block receipts.
-> The Android worker is [NPU King](https://github.com/tehNate/npu-king).
+> `batchdaddy-mainnet` company. Tasks store verified results, `MATMUL_I32` is
+> checked server-side, and payouts record per-recipient tx/block receipts.
+> Mainnet companies are **pending** until their on-chain asset owner, symbol,
+> and decimals verify. The Android worker is
+> [NPU King](https://github.com/tehNate/npu-king).
 
 ## What it does
 
@@ -140,7 +142,7 @@ company host.
 A company brings a normal CoCo `assets` sub-coin. BatchDaddy records:
 
 - `companies`: slug, name, asset ID, coin symbol/decimals, treasury address,
-  reward rates, status.
+  reward rates, network (`dev`/`mainnet`), verification state, status.
 - `company_members`: which workers joined which pool, and their payout address.
 - `company_id` / `asset_id` on jobs, reward rows, and payout batches.
 - Company-signed payout receipts (`signed_by`, tx hashes).
@@ -148,8 +150,10 @@ A company brings a normal CoCo `assets` sub-coin. BatchDaddy records:
 The platform BATCH pool is the default tenant (`batchdaddy`). Company jobs are
 isolated: a worker that has not joined a company cannot claim its tasks.
 
-On-chain asset verification (metadata, decimals, issuer) before a company goes
-active is the next hardening step. The API contract and schema are in
+On-chain asset verification is enforced for **mainnet** companies: the tracker
+fetches the public CoCo asset record and requires the asset ID, owner/treasury,
+symbol, and decimals to match before the company moves from `pending` to
+`active`. The API contract and schema are in
 [`docs/COMPANY_COINS.md`](docs/COMPANY_COINS.md).
 
 ### Mainnet BATCH

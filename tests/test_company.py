@@ -50,6 +50,8 @@ def test_company_flow_and_tenant_isolation():
         daily_cap=10,
     ))
     assert made["company"]["slug"] == "acme"
+    assert made["company"]["network"] == "dev"
+    assert made["company"]["status"] == "active"
     assert made["admin_token"]
     assert "admin_token" not in str(company.list_companies())
     assert "admin_token_hash" not in str(company.list_companies())
@@ -108,7 +110,12 @@ def test_company_flow_and_tenant_isolation():
     batch = company.prepare_payout("acme")
     assert batch["count"] == 1
     assert batch["asset_id"] == 1200
+    assert batch["network"] == "dev"
     assert batch["total"] == 0.5
+    with tracker.connect() as c:
+        assert c.execute(
+            "SELECT network FROM payouts WHERE payout_id=?", (batch["batch_id"],)
+        ).fetchone()["network"] == "dev"
 
     confirmed = company.confirm_payout("acme", batch["batch_id"], company.CompanyPayoutConfirmIn(
         tx_hash="0xabc",
@@ -145,3 +152,53 @@ def test_company_flow_and_tenant_isolation():
     assert platform_task is not None
     assert platform_task["job_id"] == platform_job["job_id"]
     assert platform_task["job_id"] != beta_job["job_id"]
+
+
+def test_mainnet_company_verification(monkeypatch):
+    _reset_db()
+    made = company.create_company(company.CompanyIn(
+        name="Mainnet Compute",
+        slug="mainnet-compute",
+        asset_id=1300,
+        treasury_address=ALICE,
+        coin_symbol="MNET",
+        coin_decimals=2,
+        network="mainnet",
+    ))
+    assert made["company"]["network"] == "mainnet"
+    assert made["company"]["status"] == "pending"
+
+    monkeypatch.setattr(company, "_fetch_asset", lambda asset_id: {
+        "assetId": 1300,
+        "name": "Mainnet Compute",
+        "symbol": "MNET",
+        "decimals": 2,
+        "owner": ALICE,
+    })
+    result = company.verify_company("mainnet-compute")
+    assert result["ok"] is True
+    assert result["status"] == "active"
+    assert company.get_company("mainnet-compute")["status"] == "active"
+    assert company.get_company("mainnet-compute")["verified_at"]
+
+    bad = company.create_company(company.CompanyIn(
+        name="Wrong Owner",
+        slug="wrong-owner",
+        asset_id=1301,
+        treasury_address=ALICE,
+        coin_symbol="BAD",
+        coin_decimals=2,
+        network="mainnet",
+    ))
+    assert bad["company"]["status"] == "pending"
+    monkeypatch.setattr(company, "_fetch_asset", lambda asset_id: {
+        "assetId": 1301,
+        "symbol": "BAD",
+        "decimals": 2,
+        "owner": BOB,
+    })
+    rejected = company.verify_company("wrong-owner")
+    assert rejected["ok"] is False
+    row = company.get_company("wrong-owner")
+    assert row["status"] == "pending"
+    assert "owner" in row["verification_error"]

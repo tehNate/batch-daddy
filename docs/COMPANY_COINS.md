@@ -4,8 +4,8 @@ Status: **multi-tenant tracker deployed to the live beta (Oct 29, 2026).**
 The additive migration, company create/list/summary, worker join, company-scoped
 jobs/tasks/rewards, and company-signed payout prepare/confirm passed the
 staging tests and are live on the tracker host. NPU King company selection ships in v0.3.0.
-On-chain asset verification and the company-admin dashboard UI are the next
-follow-ups; until verification lands, company activation is operator-verified.
+Tracker 0.4.1 adds the company-admin dashboard, the `dev`/`mainnet` network
+field, and live on-chain asset verification for mainnet companies.
 
 ## Product split
 
@@ -152,13 +152,11 @@ node chain/company-payout-agent.js
 The agent is idempotent per batch: if a tx is already in the batch's `results`,
 it skips it. The tracker confirms only after all recipients are submitted.
 
-## Asset verification (planned)
+## Asset verification (implemented)
 
-The current `POST /api/companies` validates the SS58 treasury address and stores
-the declared asset ID. It does **not** yet query the chain. Until verification
-lands, company activation is operator-verified.
-
-The planned contract is:
+`POST /api/companies` validates the SS58 treasury address and stores the
+declared asset ID and network. A **mainnet** company is created `pending`; the
+tracker then queries:
 
 ```
 GET /api/chain/mainnet/asset/:asset_id
@@ -167,7 +165,7 @@ GET /api/chain/mainnet/asset/:asset_id
 Checks:
 
 - asset exists and is active;
-- `symbol` and `decimals` match the registration;
+- asset ID, `owner`/treasury, `symbol`, and `decimals` match the registration;
 - the issuer/admin address is the declared treasury (or an approved
   multisig/proxy);
 - the treasury has enough reserve for the first payout batch (optional warning).

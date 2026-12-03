@@ -234,9 +234,16 @@ The platform payout script is `chain/batchdaddy-payout.js`.
   "coin_symbol": "ACME",
   "coin_decimals": 2,
   "reward_task": 0.5,
-  "daily_cap": 10
+  "daily_cap": 10,
+  "network": "mainnet"
 }
 ```
+
+`network` is `dev` or `mainnet` (default `dev`). Dev companies are test pools
+and activate immediately. Mainnet companies are created `pending`; the tracker
+fetches `GET /api/chain/mainnet/asset/{asset_id}` from the public CoCo API and
+requires the asset ID, owner/treasury address, symbol, and decimals to match.
+A successful verification moves the company to `active`.
 
 Response:
 
@@ -248,26 +255,46 @@ Response:
     "name": "Acme Compute",
     "asset_id": 1200,
     "treasury_address": "5...",
-    "status": "active"
+    "network": "mainnet",
+    "status": "pending",
+    "verified_at": null,
+    "verification_error": null
   },
-  "admin_token": "…"
+  "admin_token": "…",
+  "verification": {
+    "ok": true,
+    "status": "active",
+    "asset": { "asset_id": 1200, "symbol": "ACME", "decimals": 2 }
+  }
 }
 ```
 
-`admin_token` is shown once. Store it in the company's secret manager.
+`admin_token` is shown once. Store it in the company's secret manager. If the
+asset lookup fails, the company remains `pending` and `verification_error`
+explains why.
+
+### `POST /api/companies/{slug}/verify` (admin)
+
+Re-runs the on-chain verification for a company. Dev companies are marked
+active without a mainnet lookup. Mainnet companies become `active` only when
+the asset ID, owner/treasury, symbol, and decimals match; otherwise they stay
+`pending` with `verification_error` set.
 
 ### `GET /api/companies`
 
-Returns `{ "companies": [...] }`. The admin token hash is never included.
+Returns `{ "companies": [...] }` with `network`, `verified_at`, and
+`verification_error`. The admin token hash is never included.
 
 ### `GET /api/companies/{slug}`
 
-Returns one company without the token hash.
+Returns one company without the token hash, including `network`, verification
+state, and payout summary.
 
 ### `GET /api/companies/{slug}/summary`
 
 Returns the company, active worker count, jobs by state, and pending/paid
-company-coin totals.
+company-coin totals. The company object includes `network`, `verified_at`, and
+`verification_error`.
 
 ### `POST /api/companies/{slug}/join`
 

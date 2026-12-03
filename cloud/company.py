@@ -13,9 +13,11 @@ import math
 import os
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
@@ -23,6 +25,11 @@ from pydantic import BaseModel, Field
 DEFAULT_COMPANY = "batchdaddy"
 PLATFORM_ASSET_ID = int(os.environ.get("BATCH_ASSET_ID", "0") or 0)
 PLATFORM_TREASURY = os.environ.get("BATCH_TREASURY_ADDRESS", "")
+COCO_ASSET_API = os.environ.get(
+    "COCO_ASSET_API", "https://cocoio.cc/api/chain/mainnet/asset"
+).rstrip("/")
+COCO_ASSET_TIMEOUT = float(os.environ.get("COCO_ASSET_TIMEOUT", "10"))
+NETWORKS = {"dev", "mainnet"}
 
 
 def _now() -> float:
@@ -57,6 +64,8 @@ def ensure_schema(c: sqlite3.Connection) -> None:
           status TEXT NOT NULL DEFAULT 'pending',
           admin_token_hash TEXT NOT NULL,
           verified_at REAL,
+          verification_error TEXT,
+          network TEXT NOT NULL DEFAULT 'dev',
           created_at REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS company_members (
@@ -79,6 +88,9 @@ def ensure_schema(c: sqlite3.Connection) -> None:
         ("payouts", "asset_id", "INTEGER"),
         ("payouts", "signed_by", "TEXT"),
         ("payouts", "results_json", "TEXT"),
+        ("payouts", "network", "TEXT"),
+        ("companies", "network", "TEXT NOT NULL DEFAULT 'dev'"),
+        ("companies", "verification_error", "TEXT"),
     ]:
         if not _has_col(c, table, col):
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -88,14 +100,22 @@ def ensure_schema(c: sqlite3.Connection) -> None:
         """INSERT OR IGNORE INTO companies
            (company_id, slug, name, asset_id, coin_symbol, coin_decimals,
             treasury_address, reward_task, daily_cap, status, admin_token_hash,
-            verified_at, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            verified_at, verification_error, network, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (DEFAULT_COMPANY, DEFAULT_COMPANY, "BatchDaddy", PLATFORM_ASSET_ID, "BATCH", 2,
-         PLATFORM_TREASURY, 0.1, 50, "active", "", _now(), _now()),
+         PLATFORM_TREASURY, 0.1, 50, "active", "", _now(), None, "dev", _now()),
     )
+    c.execute("UPDATE companies SET network='mainnet' WHERE slug='batchdaddy-mainnet' AND (network IS NULL OR network='dev')")
+    c.execute("UPDATE companies SET network='dev' WHERE network IS NULL OR network=''")
     c.execute("UPDATE jobs SET company_id=? WHERE company_id IS NULL", (DEFAULT_COMPANY,))
     c.execute("UPDATE reward_ledger SET company_id=? WHERE company_id IS NULL", (DEFAULT_COMPANY,))
     c.execute("UPDATE payouts SET company_id=? WHERE company_id IS NULL", (DEFAULT_COMPANY,))
+    c.execute(
+        """UPDATE payouts SET network=(
+             SELECT network FROM companies WHERE companies.company_id=payouts.company_id
+           ) WHERE network IS NULL"""
+    )
+    c.execute("UPDATE payouts SET network='dev' WHERE network IS NULL")
     c.commit()
 
 
@@ -133,6 +153,7 @@ class CompanyIn(BaseModel):
     coin_decimals: int = 2
     reward_task: float = 0.1
     daily_cap: float = 50
+    network: Literal["dev", "mainnet"] = "dev"
 
 
 class CompanyJoinIn(BaseModel):
@@ -158,6 +179,10 @@ def create_company(data: CompanyIn) -> dict[str, Any]:
     token = uuid.uuid4().hex
     company_id = uuid.uuid4().hex[:12]
     now = _now()
+    network = data.network
+    if network not in NETWORKS:
+        raise ValueError("network must be dev or mainnet")
+    status = "active" if network == "dev" else "pending"
     with tracker.connect() as c:
         if _company_by_slug(c, slug):
             raise ValueError("Company slug already exists")
@@ -165,16 +190,18 @@ def create_company(data: CompanyIn) -> dict[str, Any]:
             """INSERT INTO companies
                (company_id, slug, name, asset_id, coin_symbol, coin_decimals,
                 treasury_address, reward_task, daily_cap, status, admin_token_hash,
-                verified_at, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                verified_at, verification_error, network, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (company_id, slug, data.name.strip(), data.asset_id, data.coin_symbol or None,
              max(0, min(int(data.coin_decimals), 18)), data.treasury_address,
-             data.reward_task, data.daily_cap, "active", _token_hash(token), None, now),
+             data.reward_task, data.daily_cap, status, _token_hash(token), None, None,
+             network, now),
         )
         c.commit()
     return {"company": {"company_id": company_id, "slug": slug, "name": data.name,
                         "asset_id": data.asset_id, "treasury_address": data.treasury_address,
-                        "status": "active"},
+                        "network": network, "status": status, "verified_at": None,
+                        "verification_error": None},
             "admin_token": token}
 
 
@@ -199,6 +226,116 @@ def get_company(slug: str) -> Optional[dict[str, Any]]:
         d = dict(r)
         d.pop("admin_token_hash", None)
         return d
+
+
+def _fetch_asset(asset_id: int) -> dict[str, Any]:
+    """Fetch the public CoCo asset record used to verify a company coin."""
+    url = f"{COCO_ASSET_API}/{int(asset_id)}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "batchdaddy-tracker/0.4.1",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=COCO_ASSET_TIMEOUT) as response:
+            if response.status != 200:
+                raise ValueError(f"asset API returned HTTP {response.status}")
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"asset API returned HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise ValueError(f"asset API unreachable: {exc.reason}") from exc
+
+
+def verify_company(slug: str) -> dict[str, Any]:
+    """Verify a company's asset against the public CoCo asset endpoint.
+
+    Mainnet companies are created as `pending` and become `active` only when
+    the asset id, owner/treasury, symbol, and decimals match. Dev companies are
+    local test pools and are activated without a mainnet lookup.
+    """
+    import tracker
+
+    with tracker.connect() as c:
+        company = _company_by_slug(c, slug)
+        if not company:
+            raise ValueError("Company not found")
+
+        if company["network"] != "mainnet":
+            now = _now()
+            c.execute(
+                "UPDATE companies SET status='active', verified_at=?, verification_error=NULL WHERE company_id=?",
+                (now, company["company_id"]),
+            )
+            c.commit()
+            return {
+                "ok": True,
+                "slug": slug,
+                "network": company["network"],
+                "status": "active",
+                "skipped": True,
+                "verified_at": now,
+            }
+
+        try:
+            asset = _fetch_asset(company["asset_id"])
+            returned_id = asset.get("assetId", asset.get("asset_id"))
+            if returned_id is None or int(returned_id) != int(company["asset_id"]):
+                raise ValueError(
+                    f"asset id mismatch: expected {company['asset_id']}, got {returned_id}"
+                )
+            owner = str(asset.get("owner") or "")
+            if owner != company["treasury_address"]:
+                raise ValueError(
+                    "asset owner does not match the company treasury address"
+                )
+            symbol = str(asset.get("symbol") or "").strip()
+            if company["coin_symbol"] and symbol and symbol.upper() != company["coin_symbol"].upper():
+                raise ValueError(
+                    f"asset symbol mismatch: expected {company['coin_symbol']}, got {symbol}"
+                )
+            decimals = asset.get("decimals")
+            if decimals is not None and int(decimals) != int(company["coin_decimals"]):
+                raise ValueError(
+                    f"asset decimals mismatch: expected {company['coin_decimals']}, got {decimals}"
+                )
+        except Exception as exc:
+            message = str(exc)[:500]
+            c.execute(
+                "UPDATE companies SET status='pending', verification_error=? WHERE company_id=?",
+                (message, company["company_id"]),
+            )
+            c.commit()
+            return {
+                "ok": False,
+                "slug": slug,
+                "network": "mainnet",
+                "status": "pending",
+                "error": message,
+            }
+
+        now = _now()
+        c.execute(
+            "UPDATE companies SET status='active', verified_at=?, verification_error=NULL WHERE company_id=?",
+            (now, company["company_id"]),
+        )
+        c.commit()
+        return {
+            "ok": True,
+            "slug": slug,
+            "network": "mainnet",
+            "status": "active",
+            "verified_at": now,
+            "asset": {
+                "asset_id": int(company["asset_id"]),
+                "name": asset.get("name"),
+                "symbol": asset.get("symbol"),
+                "decimals": asset.get("decimals"),
+                "owner": asset.get("owner"),
+            },
+        }
 
 
 def join_company(slug: str, data: CompanyJoinIn) -> dict[str, Any]:
@@ -280,7 +417,7 @@ def summary(slug: str) -> dict[str, Any]:
         pending = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE company_id=? AND status IN ('pending','prepared')", (cid,)).fetchone()["s"]
         paid = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE company_id=? AND status='paid'", (cid,)).fetchone()["s"]
         return {
-            "company": {k: company[k] for k in ("company_id", "slug", "name", "asset_id", "coin_symbol", "coin_decimals", "treasury_address", "status")},
+            "company": {k: company[k] for k in ("company_id", "slug", "name", "asset_id", "coin_symbol", "coin_decimals", "treasury_address", "status", "network", "verified_at", "verification_error")},
             "workers": workers,
             "jobs_by_state": {r["state"]: r["n"] for r in jobs},
             "pending_company_coin": round(float(pending or 0), 4),
@@ -319,14 +456,14 @@ def prepare_payout(slug: str) -> dict[str, Any]:
             )
         total = round(sum(p["amount"] for p in payments.values()), 4)
         c.execute(
-            """INSERT INTO payouts (payout_id, created_at, total, count, status, company_id, asset_id)
-               VALUES (?,?,?,?,?,?,?)""",
-            (batch_id, now, total, len(payments), "prepared", cid, company["asset_id"]),
+            """INSERT INTO payouts (payout_id, created_at, total, count, status, company_id, asset_id, network)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (batch_id, now, total, len(payments), "prepared", cid, company["asset_id"], company["network"]),
         )
         c.commit()
         return {"batch_id": batch_id, "asset_id": company["asset_id"],
-                "coin_decimals": company["coin_decimals"], "total": total,
-                "count": len(payments), "payments": list(payments.values())}
+                "coin_decimals": company["coin_decimals"], "network": company["network"],
+                "total": total, "count": len(payments), "payments": list(payments.values())}
 
 
 def confirm_payout(slug: str, batch_id: str, data: CompanyPayoutConfirmIn) -> dict[str, Any]:
@@ -386,7 +523,10 @@ def register_routes(app, connect, admin_check) -> None:
     def api_create_company(request: Request, data: CompanyIn):
         admin_check(request)
         try:
-            return create_company(data)
+            result = create_company(data)
+            if data.network == "mainnet":
+                result["verification"] = verify_company(result["company"]["slug"])
+            return result
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -400,6 +540,14 @@ def register_routes(app, connect, admin_check) -> None:
         if not c:
             raise HTTPException(status_code=404, detail="Company not found")
         return c
+
+    @app.post("/api/companies/{slug}/verify")
+    def api_verify_company(slug: str, request: Request):
+        admin_check(request)
+        try:
+            return verify_company(slug)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
 
     @app.get("/api/companies/{slug}/summary")
     def api_company_summary(slug: str):

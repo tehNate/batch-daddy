@@ -11,6 +11,11 @@ The mainnet company pays **1 BATCH per verified task**, daily cap 10 BATCH.
 The payout agent also funds 1.5 COCO to a new payout address for the
 asset-account deposit.
 
+> Mainnet companies are created `pending` and activate only after the public
+> asset record matches the asset ID, owner/treasury, symbol, and decimals. Use
+> the dashboard **Verify** button or `POST /api/companies/{slug}/verify` with
+> the admin token. Dev pools activate immediately.
+
 ## 1. Install NPU King
 
 Download the APK from the NPU King release (or the tracker `/downloads` link
