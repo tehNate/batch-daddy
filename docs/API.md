@@ -356,3 +356,18 @@ Marks the batch `paid`, stores the receipt, and makes the operation idempotent.
 
 The NPU King app implements this flow in
 `app/src/main/java/com/batchdaddy/worker/WorkerService.kt`.
+
+
+## Document jobs (`DOC_OCR_ANALYZE`)
+
+See [`DOCUMENT_JOBS.md`](DOCUMENT_JOBS.md) for the full manual.
+
+- `POST /api/jobs/doc` (multipart, company or admin token) — upload PDF/image, plan map tasks + optional Qwen reduce task, reserve BATCH/company-coin budget.
+- `GET /api/jobs/{job_id}/document` (company/admin token) — merged OCR pages, Qwen analyses, budget, export status; 410/empty after 72h purge.
+- `GET /api/jobs/{job_id}/input` (company/admin token) — original document while retained (≤72h).
+- `GET /api/worker/task-input/{task_id}` (worker headers `X-Worker-Id`, `X-Worker-Token`) — assigned worker downloads input or reduce chunk JSON.
+- `POST/GET /api/companies/{slug}/webhook` (company token) — configure / rotate job-export webhook (HMAC-SHA256).
+- `GET /api/companies/{slug}/spend` (company token) — job budgets, rewards by status, storage credits.
+- `GET/POST /api/companies/{slug}/storage-credits` (company token / admin token) — BATCH prepaid storage-credit ledger (charging disabled).
+
+Worker register/heartbeat now accept `capabilities` (list), `app_version`, and `models`. Document content is purged after 72 hours; tracker metadata/ledger is permanent.

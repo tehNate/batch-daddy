@@ -25,12 +25,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import company
+import documents
 
 DB_PATH = os.environ.get("BATCHDADDY_DB", "/opt/batchdaddy/tracker.db")
 ADMIN_TOKEN = os.environ.get("BATCHDADDY_ADMIN_TOKEN", "")
@@ -199,6 +200,7 @@ def init_db() -> None:
                 c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
         c.commit()
     company.ensure_schema(c)
+    documents.ensure_schema(c)
 
 
 # ─── SS58 validation (prefix 42) ─────────────────────────────────────
@@ -252,6 +254,9 @@ class RegisterIn(BaseModel):
     charging: bool = False
     android_version: str = ""
     payout_address: str = ""
+    capabilities: list[str] = Field(default_factory=list)
+    app_version: str = ""
+    models: dict[str, Any] = Field(default_factory=dict)
 
 
 class HeartbeatIn(BaseModel):
@@ -263,6 +268,9 @@ class HeartbeatIn(BaseModel):
     npu_load: float = 0
     memory_used_mb: int = 0
     status: str = "IDLE"
+    capabilities: list[str] = Field(default_factory=list)
+    app_version: str = ""
+    models: dict[str, Any] = Field(default_factory=dict)
 
 
 class NextTaskIn(BaseModel):
@@ -320,31 +328,37 @@ def register_worker(data: RegisterIn, require_secret: bool = True) -> dict[str, 
                 raise PermissionError("Device already registered with a different secret")
             worker_id = row["worker_id"]
             token = row["api_token"]
+            caps_json = json.dumps(sorted({c.strip().lower() for c in data.capabilities if c.strip()}))
+            models_json = json.dumps(data.models or {}, separators=(",", ":"))
             c.execute(
                 """UPDATE workers SET device_name=?, chipset=?, vendor=?, driver=?, api_level=?,
                    compute_units=?, max_memory_mb=?, android_version=?,
                    payout_address=COALESCE(NULLIF(?, ''), payout_address),
                    device_secret_hash=COALESCE(NULLIF(?, ''), device_secret_hash),
-                   last_seen=?, battery_pct=?, charging=?, status='IDLE'
+                   last_seen=?, battery_pct=?, charging=?, status='IDLE',
+                   capabilities=?, app_version=?, models_json=?
                    WHERE worker_id=?""",
                 (data.device_name, data.npu.chipset, data.npu.vendor, data.npu.driver,
                  data.npu.api_level, data.npu.compute_units, data.npu.max_memory_mb,
                  data.android_version, payout, secret_hash, now, data.battery_pct,
-                 int(data.charging), worker_id),
+                 int(data.charging), caps_json, data.app_version or "", models_json, worker_id),
             )
         else:
             worker_id = uuid.uuid4().hex[:8]
             token = uuid.uuid4().hex
+            caps_json = json.dumps(sorted({c.strip().lower() for c in data.capabilities if c.strip()}))
+            models_json = json.dumps(data.models or {}, separators=(",", ":"))
             c.execute(
                 """INSERT INTO workers
                    (worker_id, device_id, device_name, chipset, vendor, driver, api_level,
                     compute_units, max_memory_mb, android_version, payout_address, api_token,
-                    device_secret_hash, registered_at, last_seen, status, battery_pct, charging)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    device_secret_hash, registered_at, last_seen, status, battery_pct, charging,
+                    capabilities, app_version, models_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (worker_id, data.device_id, data.device_name, data.npu.chipset, data.npu.vendor,
                  data.npu.driver, data.npu.api_level, data.npu.compute_units, data.npu.max_memory_mb,
                  data.android_version, payout, token, secret_hash, now, now, "IDLE",
-                 data.battery_pct, int(data.charging)),
+                 data.battery_pct, int(data.charging), caps_json, data.app_version or "", models_json),
             )
         c.commit()
     return {
@@ -377,6 +391,13 @@ def heartbeat(data: HeartbeatIn, allow_legacy: bool = False) -> dict[str, Any]:
             """UPDATE workers SET last_seen=?, battery_pct=?, charging=?, status=? WHERE worker_id=?""",
             (now, data.battery_pct, int(data.charging), data.status or "IDLE", data.worker_id),
         )
+        if data.capabilities or data.app_version or data.models:
+            caps_json = json.dumps(sorted({c.strip().lower() for c in data.capabilities if c.strip()}))
+            models_json = json.dumps(data.models or {}, separators=(",", ":"))
+            c.execute(
+                "UPDATE workers SET capabilities=?, app_version=?, models_json=? WHERE worker_id=?",
+                (caps_json, data.app_version or "", models_json, data.worker_id),
+            )
         c.execute(
             """INSERT INTO heartbeats (worker_id, ts, battery_pct, charging, cpu_load, npu_load, memory_used_mb, status)
                VALUES (?,?,?,?,?,?,?,?)""",
@@ -435,45 +456,115 @@ def create_job(data: JobIn) -> dict[str, Any]:
     return {"job_id": job_id, "accepted": True, "estimated_workers": n, "total_tasks": n}
 
 
+def _caps_set(raw: Any) -> set[str]:
+    if not raw:
+        return set()
+    if isinstance(raw, list):
+        return {str(x).strip().lower() for x in raw if str(x).strip()}
+    text = str(raw).strip()
+    if not text:
+        return set()
+    try:
+        val = json.loads(text)
+        if isinstance(val, list):
+            return {str(x).strip().lower() for x in val if str(x).strip()}
+    except Exception:
+        pass
+    return {x.strip().lower() for x in text.split(",") if x.strip()}
+
+
+def _fail_timed_out_task(c: sqlite3.Connection, task: sqlite3.Row, now: float) -> None:
+    c.execute(
+        "UPDATE tasks SET status='FAILED', completed_at=?, error=? WHERE task_id=?",
+        (now, "task timed out", task["task_id"]),
+    )
+    c.execute("UPDATE jobs SET failed = failed + 1 WHERE job_id=?", (task["job_id"],))
+    if (task["job_type"] or "") == documents.DOC_JOB_TYPE:
+        documents.on_task_terminal(c, task["job_id"])
+    else:
+        job = c.execute("SELECT * FROM jobs WHERE job_id=?", (task["job_id"],)).fetchone()
+        if job and job["completed"] + job["failed"] >= job["total_tasks"]:
+            state = "COMPLETE" if job["failed"] == 0 else "FAILED"
+            c.execute(
+                "UPDATE jobs SET state=?, completed_at=? WHERE job_id=?",
+                (state, now, task["job_id"]),
+            )
+
+
 def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Optional[dict[str, Any]]:
     with connect() as c:
         row = _worker(c, worker_id)
         if not allow_legacy and token != row["api_token"]:
             raise PermissionError("Invalid worker token")
         now = _now()
+        worker_caps = _caps_set(row["capabilities"] if "capabilities" in row.keys() else "")
         # Claim atomically: one task can never be handed to two workers.
         c.execute("BEGIN IMMEDIATE")
-        c.execute(
-            """UPDATE tasks SET status='PENDING', assigned_worker=NULL, assigned_at=NULL
-               WHERE status='ASSIGNED' AND assigned_at IS NOT NULL AND assigned_at + timeout_s < ?""",
+        stale = c.execute(
+            """SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id=t.job_id
+               WHERE t.status='ASSIGNED' AND t.assigned_at IS NOT NULL AND t.assigned_at + t.timeout_s < ?""",
             (now,),
-        )
+        ).fetchall()
+        for st in stale:
+            attempts = int(st["attempts"] or 0)
+            max_attempts = int(st["max_attempts"] or 2)
+            if attempts >= max_attempts:
+                _fail_timed_out_task(c, st, now)
+            else:
+                c.execute(
+                    "UPDATE tasks SET status='PENDING', assigned_worker=NULL, assigned_at=NULL WHERE task_id=?",
+                    (st["task_id"],),
+                )
         company_ids = company.worker_company_ids(c, worker_id)
         placeholders = ','.join('?' for _ in company_ids)
-        task = c.execute(
+        candidates = c.execute(
             f"""SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id = t.job_id
                 WHERE t.status='PENDING'
                   AND (j.company_id IS NULL OR j.company_id IN ({placeholders}))
-                ORDER BY t.priority DESC, t.rowid ASC LIMIT 1""",
+                ORDER BY t.priority DESC, t.rowid ASC LIMIT 200""",
             tuple(company_ids),
-        ).fetchone()
-        if not task:
+        ).fetchall()
+        chosen = None
+        for task in candidates:
+            req = _caps_set(task["required_caps"])
+            if req and not req.issubset(worker_caps):
+                continue
+            deps_raw = task["depends_on"] or ""
+            if deps_raw:
+                try:
+                    deps = json.loads(deps_raw)
+                except Exception:
+                    deps = [x for x in str(deps_raw).split(",") if x]
+                if deps:
+                    ph = ','.join('?' for _ in deps)
+                    dep_rows = c.execute(
+                        f"SELECT status FROM tasks WHERE task_id IN ({ph})", tuple(deps)
+                    ).fetchall()
+                    statuses = {d["status"] for d in dep_rows}
+                    if any(st not in ("DONE", "FAILED", "CANCELLED") for st in statuses):
+                        continue
+                    if "DONE" not in statuses:
+                        continue
+            chosen = task
+            break
+        if not chosen:
             c.commit()
             return None
         c.execute(
-            "UPDATE tasks SET status='ASSIGNED', assigned_worker=?, assigned_at=? WHERE task_id=?",
-            (worker_id, now, task["task_id"]),
+            """UPDATE tasks SET status='ASSIGNED', assigned_worker=?, assigned_at=?,
+                      attempts=COALESCE(attempts,0)+1 WHERE task_id=? AND status='PENDING'""",
+            (worker_id, now, chosen["task_id"]),
         )
-        c.execute("UPDATE jobs SET state='PROCESSING' WHERE job_id=? AND state='DISPATCHING'", (task["job_id"],))
+        c.execute("UPDATE jobs SET state='PROCESSING' WHERE job_id=? AND state='DISPATCHING'", (chosen["job_id"],))
         c.commit()
         return {
-            "job_id": task["job_id"],
-            "task_id": task["task_id"],
-            "job_type": task["job_type"] or "",
-            "payload_b64": task["payload_b64"] or "",
-            "input_b64": task["input_b64"] or "",
-            "timeout_s": task["timeout_s"],
-            "priority": task["priority"],
+            "job_id": chosen["job_id"],
+            "task_id": chosen["task_id"],
+            "job_type": chosen["job_type"] or "",
+            "payload_b64": chosen["payload_b64"] or "",
+            "input_b64": chosen["input_b64"] or "",
+            "timeout_s": chosen["timeout_s"],
+            "priority": chosen["priority"],
         }
 
 
@@ -542,6 +633,8 @@ def _verify_result(job_type: str, payload_b64: str, raw: bytes) -> tuple[int, st
                 return 0, result_sha, f"top1 mismatch (expected {payload['expected_top1']})"
             return 1, result_sha, ""
         return 0, result_sha, "no expected_top1 in payload"
+    if job_type == documents.DOC_JOB_TYPE:
+        return documents.verify_document_result(payload_b64, raw)
     return 0, result_sha, ""
 
 
@@ -577,7 +670,7 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
                 verified, result_sha, verification_error = _verify_result(
                     job_type, task["payload_b64"] or "", raw
                 )
-                if job_type in ("MATMUL_I32", "INFERENCE") and not verified:
+                if job_type in ("MATMUL_I32", "INFERENCE", documents.DOC_JOB_TYPE) and not verified:
                     ok = False
                     error = verification_error or "verification failed"
                 elif REQUIRE_VERIFIED and not verified:
@@ -587,6 +680,10 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
                 ok = False
                 error = f"result rejected: {exc}"
                 verification_error = str(exc)
+        elif ok and job_type == documents.DOC_JOB_TYPE:
+            ok = False
+            error = "result required for verification"
+            verification_error = error
         elif ok and REQUIRE_VERIFIED and job_type in ("MATMUL_I32", "INFERENCE"):
             ok = False
             error = "result required for verification"
@@ -604,7 +701,7 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
         else:
             c.execute("UPDATE jobs SET failed = failed + 1 WHERE job_id=?", (data.job_id,))
         job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
-        if job and job["completed"] + job["failed"] >= job["total_tasks"]:
+        if job_type != documents.DOC_JOB_TYPE and job and job["completed"] + job["failed"] >= job["total_tasks"]:
             state = "COMPLETE" if job["failed"] == 0 else "FAILED"
             c.execute("UPDATE jobs SET state=?, completed_at=? WHERE job_id=?", (state, now, data.job_id))
         if ok and (not REQUIRE_VERIFIED or verified):
@@ -616,23 +713,35 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
                      compute_ms = compute_ms + excluded.compute_ms""",
                 (data.worker_id, _today(), data.compute_time_ms),
             )
-            _accrue_task_reward(c, row, data)
+            reward_amount = _accrue_task_reward(c, row, data)
+            if job_type == documents.DOC_JOB_TYPE and reward_amount and reward_amount > 0:
+                c.execute(
+                    "UPDATE jobs SET budget_spent = ROUND(budget_spent + ?, 6) WHERE job_id=?",
+                    (reward_amount, data.job_id),
+                )
+        if job_type == documents.DOC_JOB_TYPE:
+            documents.on_task_terminal(c, data.job_id)
+            job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
+            job_complete = bool(job and job["state"] in ("COMPLETE", "PARTIAL", "FAILED"))
+        else:
+            job_complete = bool(job and job["completed"] + job["failed"] >= job["total_tasks"])
         c.commit()
     return {
         "received": True,
-        "job_complete": bool(job and job["completed"] + job["failed"] >= job["total_tasks"]),
+        "job_complete": job_complete,
         "verified": bool(verified and ok),
         "result_sha256": result_sha or None,
         "verification_error": verification_error,
     }
 
 
-def _accrue_task_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: ResultIn) -> None:
-    if company.accrue_company_reward(c, worker, data):
-        return
+def _accrue_task_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: ResultIn) -> float:
+    handled, amount = company.accrue_company_reward(c, worker, data)
+    if handled:
+        return float(amount or 0.0)
     address = worker["payout_address"]
     if not address:
-        return
+        return 0.0
     today_total = c.execute(
         "SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE worker_id=? AND substr(created_at,1,10)=?",
         (worker["worker_id"], _today()),
@@ -640,12 +749,13 @@ def _accrue_task_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Result
     remaining = max(0.0, DAILY_CAP - float(today_total or 0))
     amount = math.floor(min(REWARD_TASK, remaining) * 100 + 1e-9) / 100
     if amount <= 0:
-        return
+        return 0.0
     c.execute(
         """INSERT INTO reward_ledger (worker_id, payout_address, kind, amount, job_id, task_id, status, created_at)
            VALUES (?,?,?,?,?,?,?,?)""",
         (worker["worker_id"], address, "task", amount, data.job_id, data.task_id, "pending", _iso()),
     )
+    return amount
 
 
 def get_job(job_id: str) -> Optional[dict[str, Any]]:
@@ -860,12 +970,62 @@ def summary() -> dict[str, Any]:
 
 # ─── FastAPI routes ────────────────────────────────────────────────
 
+def _is_admin(request: Request) -> bool:
+    if not ADMIN_TOKEN:
+        return False
+    token = request.headers.get("x-admin-token") or request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    return hmac.compare_digest(token, ADMIN_TOKEN)
+
+
 def _admin(request: Request) -> None:
     if not ADMIN_TOKEN:
         raise HTTPException(status_code=503, detail="Admin token is not configured on the tracker")
     token = request.headers.get("x-admin-token") or request.headers.get("authorization", "").removeprefix("Bearer ").strip()
     if not hmac.compare_digest(token, ADMIN_TOKEN):
         raise HTTPException(status_code=401, detail="Admin token required")
+
+
+def _request_company_token(request: Request) -> str:
+    return request.headers.get("x-company-token") or request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+
+
+def _require_company_or_admin(request: Request, slug: str) -> str:
+    """Authorize a job submission: admin token, or the company's own token."""
+    if _is_admin(request):
+        if not slug:
+            raise HTTPException(status_code=400, detail="company_slug required")
+        return slug
+    slug = (slug or "").strip().lower()
+    token = _request_company_token(request)
+    if not slug or not token:
+        raise HTTPException(status_code=403, detail="Company token or admin token required")
+    with connect() as c:
+        comp = company._company_by_slug(c, slug)
+        if not comp or not company._company_token_ok(c, comp, token):
+            raise HTTPException(status_code=403, detail="Invalid company token")
+        if comp["status"] != "active":
+            raise HTTPException(status_code=403, detail="Company is not active")
+    return slug
+
+
+def _authorize_job_read(request: Request, job_id: str) -> None:
+    with connect() as c:
+        job = c.execute("SELECT company_id FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        slug = None
+        if job["company_id"]:
+            row = c.execute("SELECT slug FROM companies WHERE company_id=?", (job["company_id"],)).fetchone()
+            slug = row["slug"] if row else None
+    if _is_admin(request):
+        return
+    token = _request_company_token(request)
+    with connect() as c:
+        comp = company._company_by_slug(c, slug) if slug else None
+        if not comp or not company._company_token_ok(c, comp, token):
+            raise HTTPException(status_code=403, detail="Company token or admin token required")
+        if comp["status"] != "active":
+            raise HTTPException(status_code=403, detail="Company is not active")
 
 
 def register_routes(app: FastAPI) -> None:
@@ -925,8 +1085,49 @@ def register_routes(app: FastAPI) -> None:
 
     @app.post("/api/jobs")
     def api_create_job(request: Request, data: JobIn):
-        _admin(request)
+        slug = data.company_slug.strip().lower() if data.company_slug else ""
+        if not _is_admin(request):
+            slug = _require_company_or_admin(request, slug)
+            data = data.model_copy(update={"company_slug": slug})
+        elif slug:
+            data = data.model_copy(update={"company_slug": slug})
         return create_job(data)
+
+    @app.post("/api/jobs/doc")
+    def api_create_doc_job(
+        request: Request,
+        file: UploadFile = File(...),
+        job_name: str = Form(""),
+        company_slug: str = Form(""),
+        analysis_mode: str = Form("none"),
+        analysis_prompt: str = Form(""),
+        fields_schema: str = Form(""),
+        pages_per_task: int = Form(2),
+        replicas: int = Form(1),
+        priority: int = Form(50),
+    ):
+        slug = _require_company_or_admin(request, company_slug)
+        try:
+            limit = documents.max_doc_bytes()
+            data = file.file.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError(f"document exceeds {limit} bytes")
+            return documents.plan_document_job(
+                company_slug=slug,
+                filename=file.filename or "document",
+                data=data,
+                mime=file.content_type or "",
+                job_name=job_name,
+                analysis_mode=analysis_mode,
+                analysis_prompt=analysis_prompt,
+                fields_schema=fields_schema or None,
+                pages_per_task=pages_per_task,
+                replicas=replicas,
+                priority=priority,
+                submitter="company",
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.get("/api/jobs")
     def api_jobs():
@@ -966,6 +1167,72 @@ def register_routes(app: FastAPI) -> None:
         if not row:
             raise HTTPException(status_code=404, detail="Task not found")
         return dict(row)
+
+    @app.get("/api/jobs/{job_id}/document")
+    def api_job_document(request: Request, job_id: str):
+        _authorize_job_read(request, job_id)
+        try:
+            return documents.get_job_document(job_id)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @app.get("/api/jobs/{job_id}/input")
+    def api_job_input(request: Request, job_id: str):
+        _authorize_job_read(request, job_id)
+        try:
+            info = documents.job_input_response(job_id)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=410, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        if info["storage"] == "r2":
+            try:
+                url = documents.presigned_input_url("r2", info["storage_key"], ttl_s=3600)
+            except Exception as e:
+                raise HTTPException(status_code=502, detail=f"storage error: {str(e)[:120]}")
+            return RedirectResponse(url, status_code=302)
+        path = documents.local_input_path(info["storage"], info["storage_key"])
+        if not path:
+            raise HTTPException(status_code=410, detail="input purged or unavailable")
+        return FileResponse(str(path), media_type=info["mime"], filename=info["filename"])
+
+    @app.get("/api/worker/task-input/{task_id}")
+    def api_worker_task_input(request: Request, task_id: str):
+        worker_id = request.headers.get("x-worker-id", "")
+        token = request.headers.get("x-worker-token", "")
+        with connect() as c:
+            row = c.execute(
+                """SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id=t.job_id
+                   WHERE t.task_id=?""",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Task not found")
+            if not worker_id:
+                raise HTTPException(status_code=403, detail="Worker headers required")
+            worker = _worker(c, worker_id)
+            if not hmac.compare_digest(worker["api_token"] or "", token or ""):
+                raise HTTPException(status_code=403, detail="Invalid worker token")
+            if row["status"] != "ASSIGNED" or row["assigned_worker"] != worker_id:
+                raise HTTPException(status_code=403, detail="Task is not assigned to this worker")
+            if (row["job_type"] or "") != documents.DOC_JOB_TYPE:
+                raise HTTPException(status_code=400, detail="Task has no downloadable input")
+            if (row["stage"] or "map") == "reduce":
+                return JSONResponse(documents.build_reduce_input(c, row))
+            inp = documents.get_input_row(c, row["job_id"])
+            if not inp:
+                raise HTTPException(status_code=410, detail="input purged or unavailable")
+            if inp["storage"] == "r2":
+                try:
+                    url = documents.presigned_input_url("r2", inp["storage_key"], ttl_s=600)
+                except Exception as e:
+                    raise HTTPException(status_code=502, detail=f"storage error: {str(e)[:120]}")
+                return RedirectResponse(url, status_code=302)
+            path = documents.local_input_path(inp["storage"], inp["storage_key"])
+            if not path:
+                raise HTTPException(status_code=410, detail="input purged or unavailable")
+            headers = {"X-Input-Sha256": inp["sha256"], "X-Input-Bytes": str(inp["bytes"])}
+            return FileResponse(str(path), media_type=inp["mime"], headers=headers)
 
     @app.get("/api/workers")
     def api_workers():

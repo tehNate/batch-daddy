@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
-from fastapi import HTTPException, Request
+from fastapi import Body, HTTPException, Request
 from pydantic import BaseModel, Field
 
 DEFAULT_COMPANY = "batchdaddy"
@@ -91,6 +91,10 @@ def ensure_schema(c: sqlite3.Connection) -> None:
         ("payouts", "network", "TEXT"),
         ("companies", "network", "TEXT NOT NULL DEFAULT 'dev'"),
         ("companies", "verification_error", "TEXT"),
+        ("companies", "export_webhook_url", "TEXT DEFAULT ''"),
+        ("companies", "export_webhook_secret", "TEXT DEFAULT ''"),
+        ("companies", "max_job_budget", "REAL DEFAULT 1000"),
+        ("companies", "daily_spend_cap", "REAL"),
     ]:
         if not _has_col(c, table, col):
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
@@ -153,6 +157,8 @@ class CompanyIn(BaseModel):
     coin_decimals: int = 2
     reward_task: float = 0.1
     daily_cap: float = 50
+    max_job_budget: float = 1000
+    daily_spend_cap: Optional[float] = None
     network: Literal["dev", "mainnet"] = "dev"
 
 
@@ -189,13 +195,13 @@ def create_company(data: CompanyIn) -> dict[str, Any]:
         c.execute(
             """INSERT INTO companies
                (company_id, slug, name, asset_id, coin_symbol, coin_decimals,
-                treasury_address, reward_task, daily_cap, status, admin_token_hash,
-                verified_at, verification_error, network, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                treasury_address, reward_task, daily_cap, max_job_budget, daily_spend_cap,
+                status, admin_token_hash, verified_at, verification_error, network, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (company_id, slug, data.name.strip(), data.asset_id, data.coin_symbol or None,
              max(0, min(int(data.coin_decimals), 18)), data.treasury_address,
-             data.reward_task, data.daily_cap, status, _token_hash(token), None, None,
-             network, now),
+             data.reward_task, data.daily_cap, data.max_job_budget, data.daily_spend_cap,
+             status, _token_hash(token), None, None, network, now),
         )
         c.commit()
     return {"company": {"company_id": company_id, "slug": slug, "name": data.name,
@@ -225,6 +231,7 @@ def get_company(slug: str) -> Optional[dict[str, Any]]:
             return None
         d = dict(r)
         d.pop("admin_token_hash", None)
+        d.pop("export_webhook_secret", None)
         return d
 
 
@@ -370,29 +377,42 @@ def worker_company_ids(c: sqlite3.Connection, worker_id: str) -> list[str]:
     return ids
 
 
-def accrue_company_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Any) -> bool:
-    """Return True when the task belongs to a company pool (handled here)."""
-    job = c.execute("SELECT company_id, reward_asset_id FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
+def accrue_company_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Any) -> tuple[bool, float]:
+    """Accrue a task reward for a company pool.
+
+    Returns (handled, amount). ``handled`` is True when the task belongs to a
+    company pool (even if the daily cap meant 0 was accrued); ``amount`` is the
+    company-coin amount actually written to reward_ledger.
+    """
+    job = c.execute(
+        "SELECT company_id, reward_asset_id, reward_per_task FROM jobs WHERE job_id=?",
+        (data.job_id,),
+    ).fetchone()
     if not job or not job["company_id"] or job["company_id"] == DEFAULT_COMPANY:
-        return False
+        return False, 0.0
     company = _company_by_id(c, job["company_id"])
     if not company:
-        return True
+        return True, 0.0
     member = c.execute(
         "SELECT payout_address FROM company_members WHERE company_id=? AND worker_id=? AND status='active'",
         (company["company_id"], worker["worker_id"]),
     ).fetchone()
     address = member["payout_address"] if member else worker["payout_address"]
     if not address:
-        return True
+        return True, 0.0
     today_total = c.execute(
         "SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE worker_id=? AND company_id=? AND substr(created_at,1,10)=?",
         (worker["worker_id"], company["company_id"], _today()),
     ).fetchone()["s"]
     remaining = max(0.0, float(company["daily_cap"] or 0) - float(today_total or 0))
-    amount = math.floor(min(float(company["reward_task"] or 0), remaining) * 100 + 1e-9) / 100
+    rate = float(company["reward_task"] or 0)
+    if job["reward_per_task"] is not None:
+        rate = float(job["reward_per_task"] or 0)
+    decimals = max(0, min(int(company["coin_decimals"] or 2), 18))
+    scale = 10 ** decimals
+    amount = math.floor(min(rate, remaining) * scale + 1e-9) / scale
     if amount <= 0:
-        return True
+        return True, 0.0
     c.execute(
         """INSERT INTO reward_ledger
            (worker_id, payout_address, kind, amount, job_id, task_id, status,
@@ -402,7 +422,7 @@ def accrue_company_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Any)
          "pending", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
          company["company_id"], company["asset_id"]),
     )
-    return True
+    return True, amount
 
 
 def summary(slug: str) -> dict[str, Any]:
@@ -416,12 +436,22 @@ def summary(slug: str) -> dict[str, Any]:
         jobs = c.execute("SELECT state, COUNT(*) AS n FROM jobs WHERE company_id=? GROUP BY state", (cid,)).fetchall()
         pending = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE company_id=? AND status IN ('pending','prepared')", (cid,)).fetchone()["s"]
         paid = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM reward_ledger WHERE company_id=? AND status='paid'", (cid,)).fetchone()["s"]
+        budgets = c.execute(
+            """SELECT COALESCE(SUM(budget_amount),0) AS committed,
+                      COALESCE(SUM(budget_spent),0) AS spent,
+                      COALESCE(SUM(budget_released),0) AS released
+               FROM jobs WHERE company_id=?""",
+            (cid,),
+        ).fetchone()
         return {
             "company": {k: company[k] for k in ("company_id", "slug", "name", "asset_id", "coin_symbol", "coin_decimals", "treasury_address", "status", "network", "verified_at", "verification_error")},
             "workers": workers,
             "jobs_by_state": {r["state"]: r["n"] for r in jobs},
             "pending_company_coin": round(float(pending or 0), 4),
             "paid_company_coin": round(float(paid or 0), 4),
+            "budget_committed": round(float(budgets["committed"] or 0), 4),
+            "budget_spent": round(float(budgets["spent"] or 0), 4),
+            "budget_released": round(float(budgets["released"] or 0), 4),
         }
 
 
@@ -580,5 +610,48 @@ def register_routes(app, connect, admin_check) -> None:
             _company_auth(request, c, slug)
         try:
             return confirm_payout(slug, batch_id, data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/companies/{slug}/webhook")
+    def api_set_webhook(slug: str, request: Request, data: dict = Body(...)):
+        import documents
+        with connect() as c:
+            _company_auth(request, c, slug)
+        try:
+            return documents.set_company_webhook(slug, data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/companies/{slug}/webhook")
+    def api_get_webhook(slug: str, request: Request):
+        import documents
+        with connect() as c:
+            _company_auth(request, c, slug)
+        return documents.get_company_webhook(slug)
+
+    @app.get("/api/companies/{slug}/spend")
+    def api_company_spend(slug: str, request: Request):
+        import documents
+        with connect() as c:
+            _company_auth(request, c, slug)
+        try:
+            return documents.company_spend(slug)
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+    @app.get("/api/companies/{slug}/storage-credits")
+    def api_storage_credits(slug: str, request: Request):
+        import documents
+        with connect() as c:
+            _company_auth(request, c, slug)
+        return documents.list_storage_credits(slug)
+
+    @app.post("/api/companies/{slug}/storage-credits")
+    def api_add_storage_credit(slug: str, request: Request, data: dict = Body(...)):
+        import documents
+        admin_check(request)
+        try:
+            return documents.add_storage_credit(slug, data)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))

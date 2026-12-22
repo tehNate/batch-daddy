@@ -184,6 +184,10 @@ tx hashes, custody, and the tax ledger.
   over plain HTTP.
 - The SQLite DB and backups are mode `600`; the tracker runs with `UMask=0077`.
 
+## Document OCR + Qwen jobs
+
+Company-scoped PDF/image OCR jobs with optional Qwen3.5-0.8B analysis, 72h content retention, webhook export, and job budgets/rewards. See [docs/DOCUMENT_JOBS.md](docs/DOCUMENT_JOBS.md).
+
 ## Repository layout
 
 ```

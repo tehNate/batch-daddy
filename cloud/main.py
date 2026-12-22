@@ -10,10 +10,16 @@ from fastapi import FastAPI
 import batchdaddy_pb2 as pb2
 import batchdaddy_pb2_grpc as pb2_grpc
 import tracker
+import documents
 
 app = FastAPI(title="BatchDaddy Tracker + Relay")
 tracker.init_db()
 tracker.register_routes(app)
+
+
+@app.on_event("startup")
+def _start_document_worker():
+    documents.start_background()
 
 
 class BatchDaddyServicer(pb2_grpc.BatchDaddyServicer):

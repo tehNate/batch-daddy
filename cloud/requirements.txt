@@ -3,3 +3,7 @@ grpcio-tools>=1.62
 protobuf>=4.25
 fastapi>=0.110
 uvicorn>=0.29
+pypdf>=5.1
+python-multipart>=0.0.20
+# Optional: Cloudflare R2 / S3-compatible input storage (boto3)
+boto3>=1.35

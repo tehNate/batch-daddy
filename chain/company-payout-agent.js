@@ -40,6 +40,7 @@ const BATCH_ID = process.env.BATCH_ID || '';
 const CONFIRM = process.env.CONFIRM === '1';
 const MAX_TOTAL_BATCH = Number(process.env.MAX_TOTAL_BATCH || '10');
 const COCO_FUND = Number(process.env.COCO_FUND_AMOUNT || '1.5');
+const EXPECTED_SPEC = process.env.EXPECTED_SPEC || '115';
 const COCO = 10n ** 12n;
 const RESULTS_FILE =
   process.env.RESULTS_FILE ||
@@ -114,7 +115,7 @@ async function main() {
   console.log('chain', chain, 'spec', spec, 'block', header.number.toString());
   if (process.env.NETWORK === 'mainnet') {
     if (!/mainnet/i.test(chain)) throw new Error('refusing non-mainnet chain: ' + chain);
-    if (spec !== '110') throw new Error('unexpected spec ' + spec);
+    if (spec !== EXPECTED_SPEC) throw new Error('unexpected spec ' + spec + ' (expected ' + EXPECTED_SPEC + ')');
     if (header.number.toNumber() === 0) throw new Error('chain head is block 0');
     if (Number(health.peers.toString()) < 1) throw new Error('no peers');
   }
