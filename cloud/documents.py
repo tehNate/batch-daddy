@@ -85,7 +85,7 @@ def _has_col(c: sqlite3.Connection, table: str, col: str) -> bool:
 
 
 def _input_dir() -> Path:
-    p = Path(os.environ.get("BATCH_INPUT_DIR", "/opt/coco/batchdaddy/inputs"))
+    p = Path(os.environ.get("BATCH_INPUT_DIR", "/var/lib/batchdaddy/inputs"))
     p.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(p, 0o700)

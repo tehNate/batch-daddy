@@ -254,7 +254,7 @@ fetch it while the task is ASSIGNED.
 ## 7. Retention: 72 hours for content, permanent for tracker records
 
 **Deleted at 72 hours (background maintenance runs every 15 s):**
-- Original input file (local `/opt/coco/batchdaddy/inputs` or R2 object; the
+- Original input file (local private input directory or R2 object; the
   tracker also deletes an R2 object on its own schedule and relies on the
   bucket lifecycle rule `inputs/` = 3 days as a backstop)
 - Original filename (`job_inputs` row removed)
@@ -365,7 +365,7 @@ cost rows, and storage config.
 BATCHDADDY_URL=https://batch.cocoio.cc \
 COMPANY_SLUG=batchdaddy-mainnet COMPANY_TOKEN=… \
 COCO_RPC=wss://companycoin.org/ws ASSET_ID=1011 ASSET_DECIMALS=2 \
-COMPANY_SEED_FILE=/etc/coco/batchdaddy-mainnet.seed \
+COMPANY_SEED_FILE=/path/to/company.seed \
 FUNDER_SEED_FILE=… BATCH_ID=<prepared_batch> \
 node chain/company-payout-agent.js
 # CONFIRM unset = dry run; CONFIRM=1 broadcasts (not used now)
@@ -399,7 +399,7 @@ curl -sS -X POST https://batch.cocoio.cc/api/companies/<slug>/storage-credits \
 | `BATCH_RETENTION_HOURS` | `72` | Content retention window (do not raise for prod) |
 | `BATCH_MAX_DOC_BYTES` | `20971520` | Max upload size |
 | `BATCH_MAX_DOC_PAGES` | `50` | Max PDF pages |
-| `BATCH_INPUT_DIR` | `/opt/coco/batchdaddy/inputs` | Private local input fallback |
+| `BATCH_INPUT_DIR` | `<data-dir>/inputs` | Private local input fallback |
 | `R2_ENDPOINT` / `R2_ACCOUNT_ID` | — | Cloudflare R2 endpoint (one required for R2) |
 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | — | R2 credentials (keep secret) |
 | `R2_BUCKET` / `R2_INPUT_BUCKET` | — | Bucket for inputs (prefix `inputs/`) |
@@ -410,17 +410,18 @@ curl -sS -X POST https://batch.cocoio.cc/api/companies/<slug>/storage-credits \
 
 When R2 env vars are absent the tracker uses `BATCH_INPUT_DIR` private files
 (mode 600, dir 700) and still purges at 72h. To enable R2, set all four
-`R2_*` credential/bucket variables in `/etc/coco/batchdaddy.env`, create the
-private bucket with a **3-day lifecycle expiration** for `inputs/`, and restart
-`batchdaddy-cloud`.
+`R2_*` credential/bucket variables in the tracker's environment file, create
+the private bucket with a **3-day lifecycle expiration** for `inputs/`, and
+restart the tracker service.
 
 ---
 
 ## 11. Operations / runbook
 
+After deploying tracker code/dependencies on your host:
+
 ```bash
-# On 110 (tracker host) after code/deps deploy
-/root/batch-daddy/venv/bin/python -m py_compile /root/batch-daddy/cloud/*.py
+python -m py_compile cloud/*.py
 ./scripts/backup-db.sh  # or sqlite3 .backup before restart
 systemctl restart batchdaddy-cloud
 curl -sS https://batch.cocoio.cc/api/health
@@ -434,6 +435,6 @@ Maintenance loop (inside the FastAPI process) every 15 s:
 Observability: `GET /api/jobs/<id>`, `GET /api/jobs/<id>/document` (export
 status/attempts), `GET /api/companies/<slug>/spend`, `GET /api/tracker/summary`.
 
-Backup/rollback: DB backup before deploy (`/root/backups/...`); schema changes
-are additive (`ALTER TABLE`/new tables), so old code can run against the new
-DB if rollback is needed. No mainnet chain upgrade is involved.
+Backup/rollback: take a DB backup before deploying; schema changes are additive
+(`ALTER TABLE`/new tables), so old code can run against the new DB if rollback
+is needed. No chain upgrade is involved.

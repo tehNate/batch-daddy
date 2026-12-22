@@ -220,7 +220,7 @@ Key routes:
 The beta runs on the CoCo infrastructure:
 
 - Tracker: the tracker host (`batchdaddy-cloud.service`), SQLite at
-  `/opt/batchdaddy/tracker.db`
+  `the configured tracker SQLite database (`BATCHDADDY_DB`)`
 - Public vhost: the public nginx host → `batch.cocoio.cc`
 - Platform payout / company agent host: the public nginx host
 
