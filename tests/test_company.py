@@ -28,6 +28,7 @@ from tracker import JobIn, NPUIn, RegisterIn, ResultIn  # noqa: E402
 
 
 def _reset_db():
+    tracker.DB_PATH = DB
     for suffix in ("", "-wal", "-shm"):
         try:
             os.remove(DB + suffix)

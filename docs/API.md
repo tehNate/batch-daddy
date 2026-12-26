@@ -191,6 +191,18 @@ Example:
 curl -sS https://batch.cocoio.cc/api/tracker/summary
 ```
 
+## Accounts, BATCH wallets and open test job (2026-12-26)
+
+- `GET /api/coins` — COCO + BATCH (#1011, 2 decimals, subcoin of COCO), rate **1,000 BATCH = 1 COCO (0.001 COCO/BATCH)**, welcome 10 BATCH, test completion 1 BATCH.
+- `POST /api/accounts/upsert` — website service token (`X-Service-Token`) registers `{site: cocoio|companycoin, user_id, wallet_address, email_verified}`; idempotent; creates one unique BATCH wallet per account and one `welcome` reward of 10 BATCH in `reward_ledger`. Returns `account_token` (HMAC signed, bound to account + wallet).
+- Worker register/heartbeat accept optional `account_token`; otherwise a unique `payout_address` matching an account wallet auto-links. Workers linked to an account have `account_id`.
+- `GET /api/accounts/{account_id}` and `/api/accounts/{account_id}/completions` (admin or `X-Account-Token`).
+- **Open test job** `open-test`: `MATMUL_I32`, `mode=open`, `unlimited=1`, `open_to_all=1`, `timeout_s=0` (never times out), any registered worker may pull, account gets **1 BATCH once** on first verified completion, then no further test tasks for that account. `GET /api/test-job`; `POST /api/test-job` (admin ensure). Verified completions are stored in `job_completions` (unique `(job_id, account_id)`) and returned by `GET /api/jobs/{job_id}/completions` (admin adds private worker/wallet fields).
+- `POST /api/jobs` refined fields: `mode` (`batch|open|feed`), `task_count`, `timeout_s` (0 = never), `max_attempts`, `required_caps`, `open_to_all`, `never_timeout`, `reward_once_per_account`, `reward_amount`, `idempotency_key`, `instructions`. `POST /api/jobs/preview` validates and returns the plan without creating; `POST /api/jobs/{id}/close` closes/cancels pending tasks.
+- **Autofeed / feeds:** `POST /api/feeds` creates an open feed job (LLM_GENERATE, MATMUL_I32, INFERENCE or CUSTOM_BINARY); `POST /api/feeds/{id}/items` (alias `POST /api/jobs/{id}/items`) pushes `{items:[{key?,data?,data_b64?,instruction?,payload?}]}` where each item becomes one task; `PUT /api/feeds/{id}/instructions` updates default instructions/system prompt for future items; `GET /api/feeds/{id}` lists items/status. Item keys are idempotent.
+- **On-chain completion record:** verified completions are anchored on CoCo Mainnet in the appended-only DataCoin **#399848** (`analysis.appendRows`, BatchDaddy treasury signer) via `scripts/job-completion-recorder.js`. Admin queue endpoints: `GET /api/tracker/chain-records/pending`, `POST /api/tracker/chain-records/mark`, `POST /api/tracker/chain-records/config`. Each completion stores `chain_coin_id`, `chain_row_index`, `chain_tx_hash`, `chain_block`, `chain_recorded_at`.
+- **Account reward payouts:** `POST /api/tracker/account-rewards/prepare` (admin) prepares a BATCH batch for pending `welcome` + `job_completion` rewards only; paid with `chain/company-payout-agent.js` from the BatchDaddy treasury, funding recipient asset-account deposits from BatchDaddyFees. A scheduler (`scripts/batch-worker-cycle.js`) anchors completions and pays new account rewards.
+
 ## Admin job endpoints
 
 ### `POST /api/jobs`

@@ -108,6 +108,42 @@
 
   <section>
     <h2>Batch Jobs</h2>
+    <div class="row">
+      <span id="testJobInfo" class="mono">Loading open test job…</span>
+      <button class="btn secondary" type="button" onclick="loadTestJob()">Refresh</button>
+      <a class="btn secondary" style="text-decoration:none" href="https://cocoio.cc/batch-wallet.html">BATCH wallets</a>
+    </div>
+    <details>
+      <summary>Create batch job (preview / submit)</summary>
+      <form id="createJob" class="form">
+        <label>Name<input name="job_name" required placeholder="invoice-ocr-batch"></label>
+        <label>Type<select name="job_type"><option>MATMUL_I32</option><option>INFERENCE</option><option>LLM_GENERATE</option><option>CUSTOM_BINARY</option><option>TEST_ECHO</option></select></label>
+        <label>Company slug<input name="company_slug" placeholder="batchdaddy-mainnet"></label>
+        <label>Mode<select name="mode"><option value="batch">batch</option><option value="open">open (unlimited, test)</option></select></label>
+        <label>Task count<input name="task_count" type="number" min="1" max="1000" value="1"></label>
+        <label>Timeout seconds (0 = never)<input name="timeout_s" type="number" min="0" value="300"></label>
+        <label>Priority<input name="priority" type="number" value="50"></label>
+        <label>Required caps (comma)<input name="required_caps" placeholder="llm_generate"></label>
+        <label>Payload JSON (optional)<input name="payload_json" placeholder='{"m":8,"n":8,"k":8,"seed":1234}'></label>
+        <label>Instructions (feeds)<input name="instructions" placeholder="Extract totals"></label>
+        <label>Idempotency key<input name="idempotency_key" placeholder="batch-2026-12-26-1"></label>
+        <label>&nbsp;<button class="btn secondary" type="button" onclick="submitJob(false)">Preview</button></label>
+        <label>&nbsp;<button class="btn" type="submit">Create job</button></label>
+      </form>
+      <div id="jobResult" class="mono" style="padding:10px 16px"></div>
+    </details>
+    <details>
+      <summary>Autofeed data / instructions</summary>
+      <form id="feedItem" class="form">
+        <label>Job / feed ID<input name="job_id" required placeholder="open-test or a feed job id"></label>
+        <label>Item data<input name="data" placeholder="Invoice total: 42 USD"></label>
+        <label>Item instruction (optional)<input name="instruction" placeholder="Return JSON"></label>
+        <label>Idempotency key<input name="key" placeholder="item-1"></label>
+        <label>&nbsp;<button class="btn" type="submit">Push item</button></label>
+      </form>
+      <div class="note">For an LLM feed, create it via <code>POST /api/feeds</code> with instructions, then push items here or via <code>POST /api/feeds/&lt;id&gt;/items</code>. Update defaults with <code>PUT /api/feeds/&lt;id&gt;/instructions</code>.</div>
+      <div id="feedResult" class="mono" style="padding:0 16px 10px"></div>
+    </details>
     <div id="jobsTable"><div class="empty">Loading…</div></div>
   </section>
 
@@ -123,7 +159,8 @@
   </section>
 
   <footer>
-    API: <a href="/docs">/docs</a> · <a href="/api/tracker/summary">/api/tracker/summary</a> · BATCH is a dev-chain beta token.<br>
+    API: <a href="/docs">/docs</a> · <a href="/api/tracker/summary">/api/tracker/summary</a> · <a href="/api/coins">/api/coins</a> · BATCH is CoCo Mainnet asset #1011 (1,000 BATCH = 1 COCO).<br>
+    Open test job: any registered worker, never times out, 1 BATCH once per linked account. Feed API: <code>POST /api/feeds</code> · <code>POST /api/feeds/&lt;id&gt;/items</code>.
     Rewards: phone uptime + completed batch tasks. Payouts are batched to the SS58 address set in NPU King.
     Companies bring their own CoCo sub-coin and sign their own payouts; the tracker never holds treasury keys.
   </footer>
@@ -274,7 +311,62 @@ $('createCompany').addEventListener('submit', async (e) => {
   } catch(err) { alert(err.message); }
 });
 
-load(); setInterval(load, 10000);
+function b64utf8(s){ return btoa(unescape(encodeURIComponent(s))); }
+
+async function loadTestJob(){
+  try {
+    const t = await jget('/api/test-job');
+    $('testJobInfo').textContent = `Open test job ${t.job_id} · ${t.job_type} · any registered worker · never times out · ${t.reward_amount} BATCH once per account · ${t.completed} completion${t.completed===1?'':'s'} · state ${t.state}`;
+  } catch(e) { $('testJobInfo').textContent = 'Open test job: ' + e.message; }
+}
+
+async function submitJob(create){
+  if(!adminToken()) return alert('Set the tracker admin token first');
+  const form = $('createJob');
+  const fd = new FormData(form);
+  const body = {
+    job_name: String(fd.get('job_name') || '').trim(),
+    job_type: String(fd.get('job_type') || 'MATMUL_I32'),
+    company_slug: String(fd.get('company_slug') || '').trim(),
+    mode: String(fd.get('mode') || 'batch'),
+    task_count: Number(fd.get('task_count') || 1),
+    timeout_s: Number(fd.get('timeout_s') || 0),
+    priority: Number(fd.get('priority') || 50),
+    instructions: String(fd.get('instructions') || ''),
+    idempotency_key: String(fd.get('idempotency_key') || '').trim(),
+  };
+  const caps = String(fd.get('required_caps') || '').split(',').map(s => s.trim()).filter(Boolean);
+  if(caps.length) body.required_caps = caps;
+  const payloadRaw = String(fd.get('payload_json') || '').trim();
+  if(payloadRaw){
+    try { body.payload_b64 = b64utf8(JSON.stringify(JSON.parse(payloadRaw))); }
+    catch(e) { return alert('Payload JSON invalid: ' + e.message); }
+  }
+  try {
+    const out = await jpost(create ? '/api/jobs' : '/api/jobs/preview', body, {'x-admin-token': adminToken()});
+    $('jobResult').textContent = JSON.stringify(out);
+    if(create){ await load(); await loadTestJob(); }
+  } catch(e) { $('jobResult').textContent = 'Error: ' + e.message; }
+}
+
+$('createJob').addEventListener('submit', async (e) => { e.preventDefault(); await submitJob(true); });
+$('feedItem').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if(!adminToken()) return alert('Set the tracker admin token first');
+  const fd = new FormData(e.target);
+  const jobId = String(fd.get('job_id') || '').trim();
+  if(!jobId) return alert('Job / feed ID required');
+  const item = { data: String(fd.get('data') || ''), instruction: String(fd.get('instruction') || ''), key: String(fd.get('key') || '').trim() };
+  try {
+    const out = await jpost('/api/jobs/' + encodeURIComponent(jobId) + '/items', {items:[item]}, {'x-admin-token': adminToken()});
+    $('feedResult').textContent = JSON.stringify(out);
+    await load();
+  } catch(e) { $('feedResult').textContent = 'Error: ' + e.message; }
+});
+
+$('adminToken').value = adminToken();
+if(adminToken()) $('adminState').textContent = 'token set for this tab';
+load(); loadTestJob(); setInterval(load, 10000);
 </script>
 </body>
 </html>

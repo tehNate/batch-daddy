@@ -30,6 +30,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import accounts
 import company
 import documents
 import llm
@@ -44,6 +45,14 @@ DAILY_CAP = float(os.environ.get("BATCH_DAILY_CAP", "50"))
 ONLINE_SECONDS = int(os.environ.get("BATCHDADDY_ONLINE_SECONDS", "120"))
 MAX_RESULT_BYTES = int(os.environ.get("BATCH_MAX_RESULT_BYTES", str(4 * 1024 * 1024)))
 REQUIRE_VERIFIED = os.environ.get("BATCH_REQUIRE_VERIFIED", "false").lower() in ("1", "true", "yes", "on")
+TEST_JOB_ID = os.environ.get("BATCH_TEST_JOB_ID", "open-test")
+TEST_JOB_REWARD = float(os.environ.get("BATCH_TEST_JOB_REWARD", "1.0"))
+BATCH_ASSET_ID = int(os.environ.get("BATCH_MAINNET_ASSET_ID", "1011"))
+BATCH_PER_COCO = float(os.environ.get("BATCH_PER_COCO", "1000"))
+SUPPORTED_JOB_TYPES = (
+    "MATMUL_I32", "INFERENCE", "CUSTOM_BINARY", "TENSOR_MATMUL",
+    "LLM_GENERATE", "DOC_OCR_ANALYZE", "TEST_ECHO",
+)
 
 B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -196,13 +205,49 @@ def init_db() -> None:
             ("result_bytes", "INTEGER DEFAULT 0"),
             ("verified", "INTEGER DEFAULT 0"),
             ("verification_error", "TEXT"),
+            ("account_id", "TEXT DEFAULT ''"),
+            ("never_timeout", "INTEGER DEFAULT 0"),
+            ("feed_item_id", "TEXT DEFAULT ''"),
         ]:
             if col not in task_cols:
                 c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
+        c.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_feed_item "
+            "ON tasks(job_id, feed_item_id) WHERE feed_item_id IS NOT NULL AND feed_item_id != ''"
+        )
+        job_cols = [r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()]
+        for col, ddl in [
+            ("mode", "TEXT DEFAULT 'batch'"),
+            ("open_to_all", "INTEGER DEFAULT 0"),
+            ("unlimited", "INTEGER DEFAULT 0"),
+            ("dynamic_tasks", "INTEGER DEFAULT 0"),
+            ("never_timeout", "INTEGER DEFAULT 0"),
+            ("reward_once_per_account", "INTEGER DEFAULT 0"),
+            ("reward_amount", "REAL DEFAULT 0"),
+            ("closed_at", "REAL"),
+            ("idempotency_key", "TEXT"),
+            ("required_caps", "TEXT DEFAULT ''"),
+            ("instructions", "TEXT DEFAULT ''"),
+            ("system_prompt", "TEXT DEFAULT ''"),
+            ("feed_enabled", "INTEGER DEFAULT 0"),
+            ("payload_b64", "TEXT DEFAULT ''"),
+            ("input_b64", "TEXT DEFAULT ''"),
+            ("timeout_s", "INTEGER DEFAULT 300"),
+            ("max_attempts", "INTEGER DEFAULT 2"),
+            ("feed_config", "TEXT DEFAULT ''"),
+        ]:
+            if col not in job_cols:
+                c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
         c.commit()
     company.ensure_schema(c)
     documents.ensure_schema(c)
     llm.ensure_schema(c)
+    accounts.ensure_schema(c)
+    with connect() as c:
+        try:
+            ensure_open_test_job(c)
+        except Exception:
+            pass
 
 
 # ─── SS58 validation (prefix 42) ─────────────────────────────────────
@@ -263,6 +308,7 @@ class RegisterIn(BaseModel):
     device_class: str = ""
     hardware: dict[str, Any] = Field(default_factory=dict)
     backends: list[str] = Field(default_factory=list)
+    account_token: str = ""
 
 
 class HeartbeatIn(BaseModel):
@@ -281,6 +327,7 @@ class HeartbeatIn(BaseModel):
     device_class: str = ""
     hardware: dict[str, Any] = Field(default_factory=dict)
     backends: list[str] = Field(default_factory=list)
+    account_token: str = ""
 
 
 class LLMJobIn(BaseModel):
@@ -324,6 +371,46 @@ class JobIn(BaseModel):
     target_workers: int = 1
     priority: int = 50
     submitter: str = ""
+    mode: str = "batch"                  # batch | open | feed
+    task_count: Optional[int] = None
+    timeout_s: Optional[int] = None
+    max_attempts: int = 2
+    required_caps: list[str] = Field(default_factory=list)
+    open_to_all: bool = False
+    never_timeout: bool = False
+    reward_once_per_account: bool = False
+    reward_amount: Optional[float] = None
+    idempotency_key: str = ""
+    instructions: str = ""
+
+
+class FeedIn(BaseModel):
+    job_name: str = "feed"
+    job_type: str = "LLM_GENERATE"
+    company_slug: str = ""
+    instructions: str = ""
+    system_prompt: str = ""
+    model_id: str = "qwen3.5-0.8b"
+    model_sha256: str = ""
+    max_tokens: int = 256
+    temperature: float = 0.3
+    top_p: float = 0.9
+    required_caps: list[str] = Field(default_factory=list)
+    open_to_all: bool = False
+    priority: int = 50
+    timeout_s: int = 600
+    reward_task: Optional[float] = None
+    backend_weights: Optional[dict[str, float]] = None
+    idempotency_key: str = ""
+
+
+class FeedItemIn(BaseModel):
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    data: str = ""
+    data_b64: str = ""
+    instruction: str = ""
+    key: str = ""
+    payload: Any = None
 
 
 class PayoutConfirmIn(BaseModel):
@@ -397,13 +484,19 @@ def register_worker(data: RegisterIn, require_secret: bool = True) -> dict[str, 
                  json.dumps(data.hardware) if data.hardware else "",
                  json.dumps(data.backends) if data.backends else ""),
             )
+        worker_row = c.execute("SELECT * FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+        linked = None
+        if data.account_token or payout:
+            linked = accounts.link_worker_account(c, worker_row, data.account_token)
+        worker_row = c.execute("SELECT * FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
         c.commit()
     return {
         "worker_id": worker_id,
         "api_token": token,
         "heartbeat_interval_s": 30,
-        "payout_address": payout or None,
+        "payout_address": worker_row["payout_address"] or payout or None,
         "asset_id": ASSET_ID,
+        "account_id": linked["account_id"] if linked else (worker_row["account_id"] or None),
     }
 
 
@@ -459,46 +552,486 @@ def heartbeat(data: HeartbeatIn, allow_legacy: bool = False) -> dict[str, Any]:
                      charging_seconds = charging_seconds + excluded.charging_seconds""",
                 (data.worker_id, day, delta, delta if data.charging else 0),
             )
+        if data.account_token:
+            worker_row = c.execute("SELECT * FROM workers WHERE worker_id=?", (data.worker_id,)).fetchone()
+            linked = accounts.link_worker_account(c, worker_row, data.account_token)
+            if linked:
+                worker_row = c.execute("SELECT * FROM workers WHERE worker_id=?", (data.worker_id,)).fetchone()
+        else:
+            worker_now = c.execute("SELECT * FROM workers WHERE worker_id=?", (data.worker_id,)).fetchone()
+            if worker_now and not (worker_now["account_id"] or "") and worker_now["payout_address"]:
+                accounts.link_worker_account(c, worker_now, "")
         c.commit()
     return {"acknowledged": True, "backoff_s": 30}
 
 
 # ─── Jobs / tasks ───────────────────────────────────────────────────
 
+def _norm_job_type(job_type: str) -> str:
+    jt = str(job_type or "").strip().upper()
+    if jt not in SUPPORTED_JOB_TYPES:
+        raise ValueError(f"unsupported job_type (allowed: {', '.join(SUPPORTED_JOB_TYPES)})")
+    return jt
+
+
+def _default_required_caps(job_type: str) -> list[str]:
+    if job_type == llm.LLM_JOB_TYPE:
+        return ["llm_generate"]
+    if job_type == documents.DOC_JOB_TYPE:
+        return ["ocr_mlkit|ocr_tesseract", "pdf_render"]
+    return []
+
+
+def _job_plan(c: sqlite3.Connection, data: JobIn) -> dict[str, Any]:
+    company_row = company._company_by_slug(c, data.company_slug) if data.company_slug else None
+    if data.company_slug and not company_row:
+        raise ValueError("Company not found")
+    if company_row and company_row["status"] != "active":
+        raise ValueError("Company is not active")
+    jt = _norm_job_type(data.job_type)
+    mode = (data.mode or "batch").strip().lower()
+    if mode not in ("batch", "open", "feed"):
+        raise ValueError("mode must be batch, open, or feed")
+    if company_row:
+        eligible = c.execute(
+            "SELECT COUNT(*) AS n FROM company_members WHERE company_id=? AND status='active'",
+            (company_row["company_id"],),
+        ).fetchone()["n"]
+    else:
+        eligible = c.execute("SELECT COUNT(*) AS n FROM workers").fetchone()["n"]
+    if mode == "batch":
+        n = data.task_count if data.task_count is not None else (data.target_workers or eligible or 1)
+        try:
+            n = int(n)
+        except Exception:
+            raise ValueError("task_count must be an integer")
+        if n < 1 or n > 1000:
+            raise ValueError("task_count must be 1..1000")
+    else:
+        n = 0
+    raw_timeout = data.timeout_s if data.timeout_s is not None else 300
+    timeout_s = 0 if (mode == "open" or data.never_timeout or int(raw_timeout) == 0) else int(raw_timeout)
+    if timeout_s < 0 or timeout_s > 86400:
+        raise ValueError("timeout_s must be 0..86400 (0 = never)")
+    max_attempts = max(1, min(int(data.max_attempts or 2), 10))
+    caps = [str(x).strip().lower() for x in data.required_caps if str(x).strip()]
+    if not caps:
+        caps = _default_required_caps(jt)
+    if data.payload_b64:
+        try:
+            base64.b64decode(data.payload_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"payload_b64 is not valid base64: {exc}")
+    if data.input_b64:
+        try:
+            base64.b64decode(data.input_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"input_b64 is not valid base64: {exc}")
+    reward_amount = 0.0
+    if data.reward_once_per_account:
+        if data.reward_amount is not None:
+            reward_amount = float(data.reward_amount)
+        elif company_row:
+            reward_amount = float(company_row["reward_task"] or 1.0)
+        else:
+            reward_amount = 1.0
+        if reward_amount <= 0:
+            reward_amount = 1.0
+    return {
+        "company_row": company_row,
+        "job_type": jt, "mode": mode, "task_count": n, "eligible_workers": int(eligible or 0),
+        "timeout_s": timeout_s, "never_timeout": bool(timeout_s == 0),
+        "max_attempts": max_attempts, "required_caps": caps,
+        "open_to_all": bool(data.open_to_all), "unlimited": mode in ("open", "feed"),
+        "dynamic_tasks": mode == "open", "feed_enabled": mode == "feed",
+        "reward_once_per_account": bool(data.reward_once_per_account),
+        "reward_amount": round(reward_amount, 6),
+        "instructions": (data.instructions or "")[:4000],
+    }
+
+
+def preview_job(data: JobIn) -> dict[str, Any]:
+    with connect() as c:
+        plan = _job_plan(c, data)
+    company_row = plan.pop("company_row")
+    return {
+        "preview": True,
+        "accepted": True,
+        "company_slug": company_row["slug"] if company_row else company.DEFAULT_COMPANY,
+        "job_type": plan["job_type"],
+        "mode": plan["mode"],
+        "task_count": plan["task_count"],
+        "total_tasks": plan["task_count"] if plan["mode"] == "batch" else 0,
+        "eligible_workers": plan["eligible_workers"],
+        "timeout_s": plan["timeout_s"],
+        "never_timeout": plan["never_timeout"],
+        "max_attempts": plan["max_attempts"],
+        "required_caps": plan["required_caps"],
+        "open_to_all": plan["open_to_all"],
+        "unlimited": plan["unlimited"],
+        "reward_once_per_account": plan["reward_once_per_account"],
+        "reward_amount": plan["reward_amount"],
+        "idempotency_key": data.idempotency_key or None,
+    }
+
+
 def create_job(data: JobIn) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:12]
     now = _now()
     with connect() as c:
-        company_row = company._company_by_slug(c, data.company_slug) if data.company_slug else None
-        if data.company_slug and not company_row:
-            raise ValueError("Company not found")
+        if data.idempotency_key:
+            existing = c.execute("SELECT * FROM jobs WHERE idempotency_key=?", (data.idempotency_key,)).fetchone()
+            if existing:
+                return {
+                    "job_id": existing["job_id"], "accepted": True, "idempotent": True,
+                    "estimated_workers": existing["target_workers"], "total_tasks": existing["total_tasks"],
+                    "job_type": existing["job_type"], "mode": existing["mode"], "state": existing["state"],
+                    "company_slug": data.company_slug or company.DEFAULT_COMPANY,
+                }
+        plan = _job_plan(c, data)
+        company_row = plan.pop("company_row")
         company_id = company_row["company_id"] if company_row else company.DEFAULT_COMPANY
         asset_id = company_row["asset_id"] if company_row else None
-        if company_row:
-            workers = c.execute(
-                "SELECT COUNT(*) AS n FROM company_members WHERE company_id=? AND status='active'",
-                (company_id,),
-            ).fetchone()["n"]
-        else:
-            workers = c.execute("SELECT COUNT(*) AS n FROM workers").fetchone()["n"]
-        n = data.target_workers or workers or 1
-        n = max(0, min(n, 1000))
+        state = "OPEN" if plan["mode"] in ("open", "feed") else "DISPATCHING"
+        n = plan["task_count"]
         c.execute(
-            """INSERT INTO jobs (job_id, name, job_type, priority, target_workers, state,
-               total_tasks, completed, failed, submitter, created_at, company_id, reward_asset_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (job_id, data.job_name, data.job_type, data.priority, n, "DISPATCHING", n, 0, 0,
-             data.submitter or None, now, company_id, asset_id),
+            """INSERT INTO jobs
+               (job_id, name, job_type, priority, target_workers, state, total_tasks,
+                completed, failed, submitter, created_at, company_id, reward_asset_id,
+                mode, open_to_all, unlimited, dynamic_tasks, never_timeout,
+                reward_once_per_account, reward_amount, idempotency_key, required_caps,
+                instructions, feed_enabled, payload_b64, input_b64, timeout_s, max_attempts)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (job_id, data.job_name, plan["job_type"], int(data.priority or 50),
+             0 if plan["mode"] != "batch" else n, state, 0 if plan["mode"] != "batch" else n,
+             0, 0, data.submitter or None, now, company_id, asset_id,
+             plan["mode"], int(plan["open_to_all"]), int(plan["unlimited"]),
+             int(plan["dynamic_tasks"]), int(plan["never_timeout"]),
+             int(plan["reward_once_per_account"]), plan["reward_amount"],
+             data.idempotency_key or None, json.dumps(plan["required_caps"]),
+             plan["instructions"], int(plan["feed_enabled"]), data.payload_b64,
+             data.input_b64, plan["timeout_s"], plan["max_attempts"]),
         )
+        caps_json = json.dumps(plan["required_caps"])
         for i in range(n):
             tid = f"{job_id}-{i}"
             c.execute(
-                """INSERT INTO tasks (task_id, job_id, status, payload_b64, input_b64, priority)
-                   VALUES (?,?,?,?,?,?)""",
-                (tid, job_id, "PENDING", data.payload_b64, data.input_b64, data.priority),
+                """INSERT INTO tasks
+                   (task_id, job_id, status, payload_b64, input_b64, priority, timeout_s,
+                    required_caps, attempts, max_attempts, never_timeout)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (tid, job_id, "PENDING", data.payload_b64, data.input_b64,
+                 int(data.priority or 50), plan["timeout_s"], caps_json, 0,
+                 plan["max_attempts"], int(plan["never_timeout"])),
             )
         c.commit()
-    return {"job_id": job_id, "accepted": True, "estimated_workers": n, "total_tasks": n}
+    return {
+        "job_id": job_id, "accepted": True, "estimated_workers": n, "total_tasks": n,
+        "job_type": plan["job_type"], "mode": plan["mode"], "state": state,
+        "timeout_s": plan["timeout_s"], "never_timeout": plan["never_timeout"],
+        "open_to_all": plan["open_to_all"], "unlimited": plan["unlimited"],
+        "reward_once_per_account": plan["reward_once_per_account"],
+        "reward_amount": plan["reward_amount"], "required_caps": plan["required_caps"],
+        "company_slug": company_row["slug"] if company_row else company.DEFAULT_COMPANY,
+    }
+
+
+def ensure_open_test_job(c: Optional[sqlite3.Connection] = None) -> Optional[dict[str, Any]]:
+    """Idempotently create the never-timing-out open test job for any worker.
+    It pays 1 BATCH once per linked account on the first verified completion."""
+    own = c is None
+    if own:
+        c = connect()
+    try:
+        existing = c.execute("SELECT * FROM jobs WHERE job_id=?", (TEST_JOB_ID,)).fetchone()
+        if existing:
+            return dict(existing)
+        comp = c.execute("SELECT * FROM companies WHERE slug='batchdaddy-mainnet'").fetchone()
+        if not comp:
+            return None
+        now = _now()
+        payload = base64.b64encode(json.dumps({"m": 4, "n": 4, "k": 4, "seed": 1234}, separators=(",", ":")).encode()).decode()
+        c.execute(
+            """INSERT INTO jobs
+               (job_id, name, job_type, priority, target_workers, state, total_tasks,
+                completed, failed, submitter, created_at, company_id, reward_asset_id,
+                mode, open_to_all, unlimited, dynamic_tasks, never_timeout,
+                reward_once_per_account, reward_amount, required_caps, instructions,
+                payload_b64, input_b64, timeout_s, max_attempts)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (TEST_JOB_ID, "Open Test Job (MATMUL_I32 KAT)", "MATMUL_I32", 100, 0, "OPEN",
+             0, 0, 0, "system", now, comp["company_id"], comp["asset_id"],
+             "open", 1, 1, 1, 1, 1, TEST_JOB_REWARD, "[]",
+             "Open test job: any registered worker can pull. Never times out. First verified completion per account earns 1 BATCH.",
+             payload, "", 0, 2),
+        )
+        c.commit()
+        return dict(c.execute("SELECT * FROM jobs WHERE job_id=?", (TEST_JOB_ID,)).fetchone())
+    finally:
+        if own:
+            c.close()
+
+
+def create_feed(data: FeedIn) -> dict[str, Any]:
+    """Create a long-lived feed job with a default instruction. Items pushed to
+    /api/feeds/{id}/items become tasks in this job."""
+    job_id = uuid.uuid4().hex[:12]
+    now = _now()
+    jt = _norm_job_type(data.job_type)
+    if jt not in ("LLM_GENERATE", "MATMUL_I32", "TENSOR_MATMUL", "INFERENCE", "CUSTOM_BINARY"):
+        raise ValueError("feed job_type must be LLM_GENERATE, MATMUL_I32, INFERENCE, or CUSTOM_BINARY")
+    with connect() as c:
+        if data.idempotency_key:
+            existing = c.execute("SELECT * FROM jobs WHERE idempotency_key=?", (data.idempotency_key,)).fetchone()
+            if existing:
+                return {"feed_id": existing["job_id"], "job_id": existing["job_id"], "accepted": True,
+                        "idempotent": True, "job_type": existing["job_type"], "state": existing["state"]}
+        comp = company._company_by_slug(c, data.company_slug) if data.company_slug else None
+        if not comp:
+            raise ValueError("Company not found")
+        if comp["status"] != "active":
+            raise ValueError("Company is not active")
+        model_id = ""
+        model_sha = ""
+        weights = {}
+        if jt == llm.LLM_JOB_TYPE:
+            model_id = (data.model_id or "").strip().lower()
+            mr = c.execute("SELECT * FROM models WHERE id=?", (model_id,)).fetchone()
+            if not mr or mr["status"] != "active":
+                raise ValueError("Model not found or not active")
+            man = json.loads(mr["manifest_json"])
+            tf = llm.text_model_file(man)
+            model_sha = tf["sha256"]
+            if data.model_sha256 and data.model_sha256.lower() != model_sha:
+                raise ValueError("model_sha256 does not match catalog")
+            weights = llm.backend_weights_for(data)
+        caps = [str(x).strip().lower() for x in data.required_caps if str(x).strip()]
+        if not caps:
+            caps = _default_required_caps(jt)
+        reward = float(data.reward_task) if data.reward_task is not None else float(comp["reward_task"] or 0)
+        if reward < 0:
+            raise ValueError("reward_task must be >= 0")
+        timeout_s = int(data.timeout_s if data.timeout_s is not None else 600)
+        if timeout_s == 0 or timeout_s > 86400 or timeout_s < 0:
+            raise ValueError("timeout_s must be 1..86400 for feeds")
+        feed_config = {
+            "max_tokens": int(data.max_tokens or 256),
+            "temperature": float(data.temperature if data.temperature is not None else 0.3),
+            "top_p": float(data.top_p if data.top_p is not None else 0.9),
+            "backend_weights": weights if jt == llm.LLM_JOB_TYPE else None,
+        }
+        c.execute(
+            """INSERT INTO jobs
+               (job_id, name, job_type, priority, target_workers, state, total_tasks, completed,
+                failed, submitter, created_at, company_id, reward_asset_id, mode, open_to_all,
+                unlimited, dynamic_tasks, never_timeout, reward_once_per_account, reward_amount,
+                idempotency_key, required_caps, instructions, system_prompt, feed_enabled,
+                payload_b64, input_b64, timeout_s, max_attempts, model_id, model_sha256,
+                backend_weights, feed_config, reward_per_task)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (job_id, data.job_name, jt, int(data.priority or 50), 0, "OPEN", 0, 0, 0, "feed", now,
+             comp["company_id"], comp["asset_id"], "feed", int(bool(data.open_to_all)), 1, 0, 0, 0, 0,
+             data.idempotency_key or None, json.dumps(caps), data.instructions[:4000],
+             data.system_prompt[:4000], 1, "", "", timeout_s, 2, model_id, model_sha,
+             json.dumps(weights) if weights else "", json.dumps(feed_config), reward),
+        )
+        c.commit()
+    return {
+        "feed_id": job_id, "job_id": job_id, "accepted": True, "job_type": jt,
+        "company_slug": data.company_slug, "model_id": model_id or None,
+        "model_sha256": model_sha or None, "required_caps": caps,
+        "reward_task": reward, "timeout_s": timeout_s, "open_to_all": bool(data.open_to_all),
+        "instructions": data.instructions[:4000], "system_prompt": data.system_prompt[:4000],
+        "state": "OPEN",
+    }
+
+
+def _build_feed_task_payload(job, item: dict[str, Any]) -> tuple[str, str, str]:
+    """Return (payload_b64, input_b64, instruction_used) for one feed item."""
+    jt = (job["job_type"] or "").upper()
+    instruction = str(item.get("instruction") or job["instructions"] or "").strip()
+    data = item.get("data")
+    data_b64 = item.get("data_b64")
+    text = ""
+    if data is not None:
+        text = data if isinstance(data, str) else json.dumps(data, separators=(",", ":"))
+    elif data_b64:
+        try:
+            text = base64.b64decode(str(data_b64)).decode("utf-8", "replace")
+        except Exception:
+            text = ""
+    if jt == llm.LLM_JOB_TYPE:
+        cfg = {}
+        try:
+            cfg = json.loads(job["feed_config"] or "{}")
+        except Exception:
+            cfg = {}
+        parts = []
+        if instruction:
+            parts.append(instruction)
+        if text:
+            parts.append(text)
+        prompt = "\n\n".join(parts).strip()
+        if not prompt:
+            raise ValueError("LLM feed item needs data or an instruction")
+        system_prompt = str(item.get("system_prompt") or job["system_prompt"] or "")
+        weights = cfg.get("backend_weights") or {}
+        payload = {
+            "version": 1, "kind": llm.LLM_JOB_TYPE, "job_type": llm.LLM_JOB_TYPE,
+            "model_id": job["model_id"], "model_sha256": job["model_sha256"],
+            "prompt": prompt, "system_prompt": system_prompt,
+            "max_tokens": int(item.get("max_tokens") or cfg.get("max_tokens") or 256),
+            "temperature": float(item.get("temperature") if item.get("temperature") is not None else cfg.get("temperature", 0.3)),
+            "top_p": float(item.get("top_p") if item.get("top_p") is not None else cfg.get("top_p", 0.9)),
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "backend_weights": weights,
+        }
+        p_b64 = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+        return p_b64, "", instruction
+    if jt in ("MATMUL_I32", "TENSOR_MATMUL", "INFERENCE"):
+        obj = item.get("payload")
+        if obj is None and data is not None:
+            if isinstance(data, dict):
+                obj = data
+            else:
+                try:
+                    obj = json.loads(str(data))
+                except Exception as exc:
+                    raise ValueError(f"feed item data is not valid JSON: {exc}")
+        if obj is None and data_b64:
+            try:
+                obj = json.loads(base64.b64decode(str(data_b64)).decode("utf-8"))
+            except Exception as exc:
+                raise ValueError(f"feed item data_b64 is not valid JSON: {exc}")
+        if not isinstance(obj, dict):
+            raise ValueError("feed item payload JSON object required")
+        if jt in ("MATMUL_I32", "TENSOR_MATMUL"):
+            for k in ("m", "n", "k"):
+                obj.setdefault(k, 4)
+            obj.setdefault("seed", int(uuid.uuid4().int % 2_000_000_000) + 1)
+        p_b64 = base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
+        return p_b64, "", instruction
+    if jt == "CUSTOM_BINARY":
+        p_b64 = str(item.get("payload_b64") or data_b64 or "")
+        if p_b64:
+            try:
+                base64.b64decode(p_b64, validate=True)
+            except Exception as exc:
+                raise ValueError(f"payload_b64 invalid: {exc}")
+        elif text:
+            p_b64 = base64.b64encode(text.encode()).decode()
+        return p_b64, "", instruction
+    raise ValueError("unsupported feed job_type")
+
+
+def append_feed_items(job_id: str, payload: Any) -> dict[str, Any]:
+    if hasattr(payload, "model_dump"):
+        payload = payload.model_dump()
+    if not isinstance(payload, dict):
+        raise ValueError("JSON object required")
+    items = payload.get("items")
+    if items is None:
+        items = [{k: v for k, v in payload.items() if k in ("data", "data_b64", "instruction", "key", "payload", "payload_b64", "system_prompt", "max_tokens", "temperature", "top_p")}]
+    if not isinstance(items, list) or not items:
+        raise ValueError("items[] required")
+    if len(items) > 100:
+        raise ValueError("at most 100 items per call")
+    now = _now()
+    out = []
+    with connect() as c:
+        job = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not job:
+            raise ValueError("Feed/job not found")
+        if not job["feed_enabled"]:
+            raise ValueError("Job is not a feed (create one with POST /api/feeds)")
+        if job["state"] in ("CLOSED", "PAUSED", "COMPLETE", "FAILED", "PARTIAL"):
+            raise ValueError(f"Feed is {job['state']}")
+        for raw in items:
+            if not isinstance(raw, dict):
+                raise ValueError("each item must be an object")
+            key = str(raw.get("key") or raw.get("idempotency_key") or raw.get("id") or "").strip()[:120]
+            if key:
+                dup = c.execute(
+                    "SELECT task_id, status FROM tasks WHERE job_id=? AND feed_item_id=?",
+                    (job_id, key),
+                ).fetchone()
+                if dup:
+                    out.append({"key": key, "task_id": dup["task_id"], "status": dup["status"], "duplicate": True})
+                    continue
+            p_b64, input_b64, instr = _build_feed_task_payload(job, raw)
+            if not key:
+                key = uuid.uuid4().hex[:16]
+            tid = f"{job_id}-{uuid.uuid4().hex[:8]}"
+            c.execute(
+                """INSERT INTO tasks
+                   (task_id, job_id, status, payload_b64, input_b64, priority, timeout_s,
+                    required_caps, attempts, max_attempts, never_timeout, feed_item_id,
+                    model_id, model_sha256)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (tid, job_id, "PENDING", p_b64, input_b64, int(job["priority"] or 50),
+                 int(job["timeout_s"] or 600), job["required_caps"] or "[]", 0,
+                 int(job["max_attempts"] or 2), 0, key,
+                 job["model_id"] or "", job["model_sha256"] or ""),
+            )
+            c.execute("UPDATE jobs SET total_tasks = total_tasks + 1 WHERE job_id=?", (job_id,))
+            out.append({"key": key, "task_id": tid, "status": "PENDING", "duplicate": False,
+                        "instruction": instr})
+        c.commit()
+    return {"feed_id": job_id, "accepted": len(out), "items": out}
+
+
+def update_feed_instructions(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    with connect() as c:
+        job = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not job:
+            raise ValueError("Feed/job not found")
+        if not job["feed_enabled"]:
+            raise ValueError("Job is not a feed")
+        instructions = str(payload.get("instructions") if payload.get("instructions") is not None else job["instructions"] or "")[:4000]
+        system_prompt = str(payload.get("system_prompt") if payload.get("system_prompt") is not None else job["system_prompt"] or "")[:4000]
+        c.execute("UPDATE jobs SET instructions=?, system_prompt=? WHERE job_id=?", (instructions, system_prompt, job_id))
+        c.commit()
+    return {"feed_id": job_id, "instructions": instructions, "system_prompt": system_prompt, "updated": True}
+
+
+def get_feed(job_id: str) -> Optional[dict[str, Any]]:
+    with connect() as c:
+        job = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not job:
+            return None
+        tasks = c.execute(
+            "SELECT task_id, status, feed_item_id, assigned_worker, result_sha256, verified, completed_at, error "
+            "FROM tasks WHERE job_id=? ORDER BY rowid ASC", (job_id,),
+        ).fetchall()
+        comp = None
+        if job["company_id"]:
+            comp = c.execute("SELECT slug FROM companies WHERE company_id=?", (job["company_id"],)).fetchone()
+        return {
+            "feed_id": job["job_id"], "job_id": job["job_id"], "name": job["name"],
+            "job_type": job["job_type"], "state": job["state"],
+            "company_slug": comp["slug"] if comp else None,
+            "instructions": job["instructions"], "system_prompt": job["system_prompt"],
+            "model_id": job["model_id"] or None, "model_sha256": job["model_sha256"] or None,
+            "required_caps": json.loads(job["required_caps"] or "[]"),
+            "reward_task": job["reward_per_task"], "timeout_s": job["timeout_s"],
+            "open_to_all": bool(job["open_to_all"]), "total_items": len(tasks),
+            "items": [dict(t) for t in tasks], "created_at": job["created_at"],
+        }
+
+
+def close_job(job_id: str) -> dict[str, Any]:
+    now = _now()
+    with connect() as c:
+        job = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not job:
+            raise ValueError("Job not found")
+        c.execute("UPDATE jobs SET state='CLOSED', closed_at=? WHERE job_id=?", (now, job_id))
+        c.execute(
+            "UPDATE tasks SET status='CANCELLED', completed_at=? WHERE job_id=? AND status='PENDING'",
+            (now, job_id),
+        )
+        c.commit()
+    return {"ok": True, "job_id": job_id, "state": "CLOSED", "closed_at": now}
 
 
 def _caps_match(raw: Any, worker_caps: set[str]) -> bool:
@@ -548,12 +1081,53 @@ def _fail_timed_out_task(c: sqlite3.Connection, task: sqlite3.Row, now: float) -
         documents.on_task_terminal(c, task["job_id"])
     else:
         job = c.execute("SELECT * FROM jobs WHERE job_id=?", (task["job_id"],)).fetchone()
-        if job and job["completed"] + job["failed"] >= job["total_tasks"]:
+        if job and not job["unlimited"] and job["completed"] + job["failed"] >= job["total_tasks"]:
             state = "COMPLETE" if job["failed"] == 0 else "FAILED"
             c.execute(
                 "UPDATE jobs SET state=?, completed_at=? WHERE job_id=?",
                 (state, now, task["job_id"]),
             )
+
+
+def _open_task_payload(job) -> str:
+    jt = (job["job_type"] or "").upper()
+    template = job["payload_b64"] or ""
+    if jt == "MATMUL_I32":
+        try:
+            obj = json.loads(base64.b64decode(template)) if template else {"m": 4, "n": 4, "k": 4, "seed": 1234}
+        except Exception:
+            obj = {"m": 4, "n": 4, "k": 4, "seed": 1234}
+        obj.setdefault("m", 4); obj.setdefault("n", 4); obj.setdefault("k", 4)
+        # A fresh seed per pull keeps the test job non-replayable while still KAT-verified.
+        obj["seed"] = int(uuid.uuid4().int % 2_000_000_000) + 1
+        return base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
+    return template
+
+
+def _task_view(row) -> dict[str, Any]:
+    return {
+        "job_id": row["job_id"],
+        "task_id": row["task_id"],
+        "job_type": row["job_type"] or "",
+        "payload_b64": row["payload_b64"] or "",
+        "input_b64": row["input_b64"] or "",
+        "timeout_s": row["timeout_s"],
+        "priority": row["priority"],
+    }
+
+
+def _open_job_caps_ok(job, worker_caps: set[str], worker_model_pairs: set, worker_model_ids: set) -> bool:
+    if not _caps_match(job["required_caps"] if "required_caps" in job.keys() else "", worker_caps):
+        return False
+    req_mid = (job["model_id"] or "").lower() if "model_id" in job.keys() and job["model_id"] else ""
+    req_sha = (job["model_sha256"] or "").lower() if "model_sha256" in job.keys() and job["model_sha256"] else ""
+    if req_mid:
+        if req_sha:
+            if (req_mid, req_sha) not in worker_model_pairs:
+                return False
+        elif req_mid not in worker_model_ids:
+            return False
+    return True
 
 
 def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Optional[dict[str, Any]]:
@@ -568,9 +1142,17 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
         )
         # Claim atomically: one task can never be handed to two workers.
         c.execute("BEGIN IMMEDIATE")
+        account_id = row["account_id"] or ""
+        if not account_id and row["payout_address"]:
+            linked = accounts.link_worker_account(c, row, "")
+            if linked:
+                account_id = linked["account_id"]
         stale = c.execute(
             """SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id=t.job_id
-               WHERE t.status='ASSIGNED' AND t.assigned_at IS NOT NULL AND t.assigned_at + t.timeout_s < ?""",
+               WHERE t.status='ASSIGNED' AND t.assigned_at IS NOT NULL
+                 AND COALESCE(t.timeout_s,0) > 0 AND COALESCE(t.never_timeout,0)=0
+                 AND COALESCE(j.unlimited,0)=0 AND COALESCE(j.never_timeout,0)=0
+                 AND t.assigned_at + t.timeout_s < ?""",
             (now,),
         ).fetchall()
         for st in stale:
@@ -588,7 +1170,8 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
         candidates = c.execute(
             f"""SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id = t.job_id
                 WHERE t.status='PENDING'
-                  AND (j.company_id IS NULL OR j.company_id IN ({placeholders}))
+                  AND COALESCE(j.state,'DISPATCHING') NOT IN ('CLOSED','PAUSED')
+                  AND (j.company_id IS NULL OR j.company_id IN ({placeholders}) OR COALESCE(j.open_to_all,0)=1)
                 ORDER BY t.priority DESC, t.rowid ASC LIMIT 200""",
             tuple(company_ids),
         ).fetchall()
@@ -622,25 +1205,77 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
                         continue
             chosen = task
             break
-        if not chosen:
+        if chosen:
+            c.execute(
+                """UPDATE tasks SET status='ASSIGNED', assigned_worker=?, assigned_at=?,
+                          attempts=COALESCE(attempts,0)+1 WHERE task_id=? AND status='PENDING'""",
+                (worker_id, now, chosen["task_id"]),
+            )
+            c.execute("UPDATE jobs SET state='PROCESSING' WHERE job_id=? AND state='DISPATCHING'", (chosen["job_id"],))
             c.commit()
-            return None
-        c.execute(
-            """UPDATE tasks SET status='ASSIGNED', assigned_worker=?, assigned_at=?,
-                      attempts=COALESCE(attempts,0)+1 WHERE task_id=? AND status='PENDING'""",
-            (worker_id, now, chosen["task_id"]),
-        )
-        c.execute("UPDATE jobs SET state='PROCESSING' WHERE job_id=? AND state='DISPATCHING'", (chosen["job_id"],))
+            return _task_view(chosen)
+
+        # Open/unlimited dynamic jobs (e.g. open-test): reuse this worker's
+        # already-assigned task, otherwise mint a fresh one on demand.
+        open_jobs = c.execute(
+            f"""SELECT j.* FROM jobs j
+                WHERE COALESCE(j.unlimited,0)=1 AND COALESCE(j.dynamic_tasks,0)=1
+                  AND COALESCE(j.state,'OPEN') NOT IN ('CLOSED','PAUSED','COMPLETE','FAILED','PARTIAL')
+                  AND (j.company_id IS NULL OR j.company_id IN ({placeholders}) OR COALESCE(j.open_to_all,0)=1)
+                ORDER BY j.priority DESC, j.created_at ASC""",
+            tuple(company_ids),
+        ).fetchall()
+        for job in open_jobs:
+            if not _open_job_caps_ok(job, worker_caps, worker_model_pairs, worker_model_ids):
+                continue
+            if job["reward_once_per_account"]:
+                if account_id:
+                    done = c.execute(
+                        "SELECT 1 FROM job_completions WHERE job_id=? AND account_id=? LIMIT 1",
+                        (job["job_id"], account_id),
+                    ).fetchone()
+                    if done:
+                        continue
+                else:
+                    done = c.execute(
+                        "SELECT 1 FROM tasks WHERE job_id=? AND assigned_worker=? AND status='DONE' LIMIT 1",
+                        (job["job_id"], worker_id),
+                    ).fetchone()
+                    if done:
+                        continue
+            existing = c.execute(
+                """SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id=t.job_id
+                   WHERE t.job_id=? AND t.status='ASSIGNED' AND t.assigned_worker=?
+                   ORDER BY t.rowid DESC LIMIT 1""",
+                (job["job_id"], worker_id),
+            ).fetchone()
+            if existing:
+                c.commit()
+                return _task_view(existing)
+            tid = f"{job['job_id']}-{uuid.uuid4().hex[:8]}"
+            payload_b64 = _open_task_payload(job)
+            timeout_s = 0 if job["never_timeout"] else int(job["timeout_s"] or 0)
+            c.execute(
+                """INSERT INTO tasks
+                   (task_id, job_id, status, assigned_worker, assigned_at, payload_b64, input_b64,
+                    timeout_s, priority, required_caps, attempts, max_attempts,
+                    never_timeout, model_id, model_sha256)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (tid, job["job_id"], "ASSIGNED", worker_id, now, payload_b64,
+                 job["input_b64"] or "", timeout_s, int(job["priority"] or 50),
+                 job["required_caps"] or "[]", 1, int(job["max_attempts"] or 2),
+                 1 if timeout_s == 0 else 0, job["model_id"] or "", job["model_sha256"] or ""),
+            )
+            c.execute("UPDATE jobs SET total_tasks = total_tasks + 1 WHERE job_id=?", (job["job_id"],))
+            c.commit()
+            return {
+                "job_id": job["job_id"], "task_id": tid,
+                "job_type": job["job_type"] or "", "payload_b64": payload_b64,
+                "input_b64": job["input_b64"] or "", "timeout_s": timeout_s,
+                "priority": int(job["priority"] or 50),
+            }
         c.commit()
-        return {
-            "job_id": chosen["job_id"],
-            "task_id": chosen["task_id"],
-            "job_type": chosen["job_type"] or "",
-            "payload_b64": chosen["payload_b64"] or "",
-            "input_b64": chosen["input_b64"] or "",
-            "timeout_s": chosen["timeout_s"],
-            "priority": chosen["priority"],
-        }
+        return None
 
 
 def _xorshift32(seed: int):
@@ -720,6 +1355,9 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
         row = _worker(c, data.worker_id)
         if not allow_legacy and data.token != row["api_token"]:
             raise PermissionError("Invalid worker token")
+        if not (row["account_id"] or "") and row["payout_address"]:
+            accounts.link_worker_account(c, row, "")
+            row = _worker(c, data.worker_id)
         task = c.execute(
             """SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id=t.job_id
                WHERE t.task_id=? AND t.job_id=?""",
@@ -768,16 +1406,17 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
         c.execute(
             """UPDATE tasks SET status=?, assigned_worker=?, completed_at=?, compute_time_ms=?,
                error=?, result_b64=?, result_sha256=?, result_bytes=?, verified=?,
-               verification_error=? WHERE task_id=?""",
+               verification_error=?, account_id=? WHERE task_id=?""",
             ("DONE" if ok else "FAILED", data.worker_id, now, data.compute_time_ms,
              error, result_b64[:MAX_RESULT_BYTES], result_sha or None, result_bytes,
-             verified if ok else 0, verification_error, data.task_id),
+             verified if ok else 0, verification_error, row["account_id"] or "", data.task_id),
         )
         if ok:
             c.execute("UPDATE jobs SET completed = completed + 1 WHERE job_id=?", (data.job_id,))
         else:
             c.execute("UPDATE jobs SET failed = failed + 1 WHERE job_id=?", (data.job_id,))
         job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
+        is_unlimited = bool(job and job["unlimited"])
         task_weight = 1.0
         meta = {"backend": "", "platform": "", "gpu_name": ""}
         if job_type in (llm.LLM_JOB_TYPE, documents.DOC_JOB_TYPE) and result_b64:
@@ -791,7 +1430,8 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
             except Exception:
                 meta = {"backend": "cpu", "platform": "", "gpu_name": ""}
                 task_weight = 0.5 if job_type == llm.LLM_JOB_TYPE else 1.0
-        if job_type not in (documents.DOC_JOB_TYPE, llm.LLM_JOB_TYPE) and job and job["completed"] + job["failed"] >= job["total_tasks"]:
+        meta["model_id"] = (task["model_id"] or (job["model_id"] if job else "") or "")
+        if job_type not in (documents.DOC_JOB_TYPE, llm.LLM_JOB_TYPE) and job and not is_unlimited and job["completed"] + job["failed"] >= job["total_tasks"]:
             state = "COMPLETE" if job["failed"] == 0 else "FAILED"
             c.execute("UPDATE jobs SET state=?, completed_at=? WHERE job_id=?", (state, now, data.job_id))
         if job_type in (llm.LLM_JOB_TYPE, documents.DOC_JOB_TYPE):
@@ -801,6 +1441,8 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
             )
             if meta["backend"]:
                 c.execute("UPDATE workers SET last_backend=? WHERE worker_id=?", (meta["backend"], data.worker_id))
+        completion = {"recorded": False, "already_completed": False, "account_id": None, "reward_amount": 0.0}
+        reward_amount = 0.0
         if ok and (not REQUIRE_VERIFIED or verified):
             c.execute(
                 """INSERT INTO usage_daily (worker_id, date, tasks_completed, compute_ms)
@@ -810,20 +1452,35 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
                      compute_ms = compute_ms + excluded.compute_ms""",
                 (data.worker_id, _today(), data.compute_time_ms),
             )
-            reward_amount = _accrue_task_reward(c, row, data, task_weight)
-            if job_type in (documents.DOC_JOB_TYPE, llm.LLM_JOB_TYPE) and reward_amount and reward_amount > 0:
-                c.execute(
-                    "UPDATE jobs SET budget_spent = ROUND(budget_spent + ?, 6) WHERE job_id=?",
-                    (reward_amount, data.job_id),
+            if job and job["reward_once_per_account"]:
+                completion = accounts.record_job_completion(
+                    c, job, task, row, result_sha, meta,
+                    reward_amount=float(job["reward_amount"] or 0),
                 )
-        if job_type == documents.DOC_JOB_TYPE:
+                reward_amount = float(completion.get("reward_amount") or 0)
+                if not completion.get("account_id"):
+                    completion["note"] = "worker payout_address is not linked to a registered account; no completion reward"
+            else:
+                reward_amount = _accrue_task_reward(c, row, data, task_weight)
+                if job_type in (documents.DOC_JOB_TYPE, llm.LLM_JOB_TYPE) and reward_amount and reward_amount > 0:
+                    c.execute(
+                        "UPDATE jobs SET budget_spent = ROUND(budget_spent + ?, 6) WHERE job_id=?",
+                        (reward_amount, data.job_id),
+                    )
+                if job:
+                    completion = accounts.record_job_completion(c, job, task, row, result_sha, meta, reward_amount=0)
+                    # standard reward already paid above; expose account identity only
+                    completion["reward_amount"] = reward_amount
+        if job_type == documents.DOC_JOB_TYPE and not is_unlimited:
             documents.on_task_terminal(c, data.job_id)
             job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
             job_complete = bool(job and job["state"] in ("COMPLETE", "PARTIAL", "FAILED"))
-        elif job_type == llm.LLM_JOB_TYPE:
+        elif job_type == llm.LLM_JOB_TYPE and not is_unlimited:
             llm.on_task_terminal(c, data.job_id)
             job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
             job_complete = bool(job and job["state"] in ("COMPLETE", "PARTIAL", "FAILED"))
+        elif is_unlimited:
+            job_complete = False
         else:
             job_complete = bool(job and job["completed"] + job["failed"] >= job["total_tasks"])
         c.commit()
@@ -833,6 +1490,11 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
         "verified": bool(verified and ok),
         "result_sha256": result_sha or None,
         "verification_error": verification_error,
+        "account_id": completion.get("account_id") or (row["account_id"] or None),
+        "completion_recorded": bool(completion.get("recorded")),
+        "already_completed": bool(completion.get("already_completed")),
+        "reward_amount": reward_amount,
+        "completion": completion,
     }
 
 
@@ -1202,9 +1864,138 @@ def register_routes(app: FastAPI) -> None:
         if not _is_admin(request):
             slug = _require_company_or_admin(request, slug)
             data = data.model_copy(update={"company_slug": slug})
-        elif slug:
+        else:
             data = data.model_copy(update={"company_slug": slug})
-        return create_job(data)
+        try:
+            return create_job(data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/jobs/preview")
+    def api_preview_job(request: Request, data: JobIn):
+        slug = data.company_slug.strip().lower() if data.company_slug else ""
+        if not _is_admin(request):
+            slug = _require_company_or_admin(request, slug)
+        data = data.model_copy(update={"company_slug": slug})
+        try:
+            return preview_job(data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/test-job")
+    def api_test_job():
+        job = ensure_open_test_job()
+        if not job:
+            raise HTTPException(status_code=404, detail="batchdaddy-mainnet company not configured")
+        return {
+            "job_id": job["job_id"], "name": job["name"], "job_type": job["job_type"],
+            "state": job["state"], "mode": job["mode"], "open_to_all": bool(job["open_to_all"]),
+            "never_timeout": bool(job["never_timeout"]), "timeout_s": job["timeout_s"],
+            "reward_amount": job["reward_amount"], "reward_once_per_account": bool(job["reward_once_per_account"]),
+            "reward_asset_id": job["reward_asset_id"], "completed": job["completed"],
+            "total_tasks": job["total_tasks"], "instructions": job["instructions"],
+            "company_slug": "batchdaddy-mainnet",
+        }
+
+    @app.post("/api/test-job")
+    def api_test_job_ensure(request: Request):
+        _admin(request)
+        job = ensure_open_test_job()
+        if not job:
+            raise HTTPException(status_code=400, detail="batchdaddy-mainnet company not configured")
+        return {"ok": True, "job_id": job["job_id"], "state": job["state"]}
+
+    @app.post("/api/feeds")
+    def api_create_feed(request: Request, data: FeedIn):
+        slug = data.company_slug.strip().lower() if data.company_slug else ""
+        slug = _require_company_or_admin(request, slug)
+        data = data.model_copy(update={"company_slug": slug})
+        try:
+            return create_feed(data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    def _feed_owner_slug(feed_id: str) -> str:
+        with connect() as c:
+            job = c.execute("SELECT company_id FROM jobs WHERE job_id=?", (feed_id,)).fetchone()
+            if not job:
+                raise HTTPException(status_code=404, detail="Feed not found")
+            comp = c.execute("SELECT slug FROM companies WHERE company_id=?", (job["company_id"],)).fetchone() if job["company_id"] else None
+            return comp["slug"] if comp else ""
+
+    @app.post("/api/feeds/{feed_id}/items")
+    def api_feed_items(request: Request, feed_id: str, payload: dict = Body(...)):
+        slug = _feed_owner_slug(feed_id)
+        if not _is_admin(request):
+            _require_company_or_admin(request, slug)
+        try:
+            return append_feed_items(feed_id, payload)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.put("/api/feeds/{feed_id}/instructions")
+    def api_feed_instructions(request: Request, feed_id: str, payload: dict = Body(...)):
+        slug = _feed_owner_slug(feed_id)
+        if not _is_admin(request):
+            _require_company_or_admin(request, slug)
+        try:
+            return update_feed_instructions(feed_id, payload)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/feeds/{feed_id}")
+    def api_get_feed(feed_id: str):
+        out = get_feed(feed_id)
+        if not out:
+            raise HTTPException(status_code=404, detail="Feed not found")
+        return out
+
+    @app.post("/api/jobs/{job_id}/items")
+    def api_job_items(request: Request, job_id: str, payload: dict = Body(...)):
+        slug = _feed_owner_slug(job_id)
+        if not _is_admin(request):
+            _require_company_or_admin(request, slug)
+        try:
+            return append_feed_items(job_id, payload)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.put("/api/jobs/{job_id}/instructions")
+    def api_job_instructions(request: Request, job_id: str, payload: dict = Body(...)):
+        slug = _feed_owner_slug(job_id)
+        if not _is_admin(request):
+            _require_company_or_admin(request, slug)
+        try:
+            return update_feed_instructions(job_id, payload)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/jobs/{job_id}/close")
+    def api_close_job(request: Request, job_id: str):
+        _authorize_job_read(request, job_id)
+        try:
+            return close_job(job_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/coins")
+    def api_coins():
+        return {
+            "coins": [
+                {"symbol": "COCO", "name": "CoCo", "native": True, "decimals": 12, "network": "mainnet"},
+                {
+                    "symbol": "BATCH", "name": "Batch", "asset_id": BATCH_ASSET_ID,
+                    "decimals": 2, "network": "mainnet", "subcoin_of": "COCO",
+                    "issuer": TREASURY_ADDRESS or None,
+                },
+            ],
+            "rates": {
+                "BATCH_per_COCO": BATCH_PER_COCO,
+                "COCO_per_BATCH": round(1.0 / BATCH_PER_COCO, 12),
+            },
+            "rewards": {"welcome_batch": float(os.environ.get("BATCH_WELCOME_AMOUNT", "10.0")),
+                        "test_job_completion_batch": TEST_JOB_REWARD},
+        }
 
     @app.get("/api/models")
     def api_models():
@@ -1475,3 +2266,4 @@ def register_routes(app: FastAPI) -> None:
         return confirm_payout(data)
 
     company.register_routes(app, connect, _admin)
+    accounts.register_routes(app, connect, _is_admin, valid_ss58)
