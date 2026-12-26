@@ -459,7 +459,7 @@ def plan_document_job(
                 "fields_schema": fields_schema,
                 "max_tokens": 200 if analysis_mode != "fields" else 256,
             }
-            map_caps = ["ocr_mlkit", "pdf_render"] + (["qwen_text"] if analysis_mode != "none" else [])
+            map_caps = ["ocr_mlkit|ocr_tesseract", "pdf_render"] + (["qwen_text"] if analysis_mode != "none" else [])
             for chunk_idx, start in enumerate(range(0, page_count, pages_per_task)):
                 end = min(start + pages_per_task, page_count)
                 for replica in range(replicas):

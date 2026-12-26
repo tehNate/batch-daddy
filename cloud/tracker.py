@@ -25,13 +25,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import company
 import documents
+import llm
 
 DB_PATH = os.environ.get("BATCHDADDY_DB", "/opt/batchdaddy/tracker.db")
 ADMIN_TOKEN = os.environ.get("BATCHDADDY_ADMIN_TOKEN", "")
@@ -201,6 +202,7 @@ def init_db() -> None:
         c.commit()
     company.ensure_schema(c)
     documents.ensure_schema(c)
+    llm.ensure_schema(c)
 
 
 # ─── SS58 validation (prefix 42) ─────────────────────────────────────
@@ -256,7 +258,11 @@ class RegisterIn(BaseModel):
     payout_address: str = ""
     capabilities: list[str] = Field(default_factory=list)
     app_version: str = ""
-    models: dict[str, Any] = Field(default_factory=dict)
+    models: Any = Field(default_factory=dict)
+    platform: str = ""
+    device_class: str = ""
+    hardware: dict[str, Any] = Field(default_factory=dict)
+    backends: list[str] = Field(default_factory=list)
 
 
 class HeartbeatIn(BaseModel):
@@ -270,7 +276,27 @@ class HeartbeatIn(BaseModel):
     status: str = "IDLE"
     capabilities: list[str] = Field(default_factory=list)
     app_version: str = ""
-    models: dict[str, Any] = Field(default_factory=dict)
+    models: Any = Field(default_factory=dict)
+    platform: str = ""
+    device_class: str = ""
+    hardware: dict[str, Any] = Field(default_factory=dict)
+    backends: list[str] = Field(default_factory=list)
+
+
+class LLMJobIn(BaseModel):
+    job_name: str = "llm-job"
+    company_slug: str = ""
+    model_id: str = "qwen3.5-0.8b"
+    model_sha256: str = ""
+    prompt: str = ""
+    system_prompt: str = ""
+    max_tokens: int = 256
+    temperature: float = 0.3
+    top_p: float = 0.9
+    target_workers: int = 1
+    priority: int = 50
+    timeout_s: int = 600
+    backend_weights: Optional[dict[str, float]] = None
 
 
 class NextTaskIn(BaseModel):
@@ -329,36 +355,47 @@ def register_worker(data: RegisterIn, require_secret: bool = True) -> dict[str, 
             worker_id = row["worker_id"]
             token = row["api_token"]
             caps_json = json.dumps(sorted({c.strip().lower() for c in data.capabilities if c.strip()}))
-            models_json = json.dumps(data.models or {}, separators=(",", ":"))
+            models_json = json.dumps(data.models if data.models is not None else {}, separators=(",", ":"))
             c.execute(
                 """UPDATE workers SET device_name=?, chipset=?, vendor=?, driver=?, api_level=?,
                    compute_units=?, max_memory_mb=?, android_version=?,
                    payout_address=COALESCE(NULLIF(?, ''), payout_address),
                    device_secret_hash=COALESCE(NULLIF(?, ''), device_secret_hash),
                    last_seen=?, battery_pct=?, charging=?, status='IDLE',
-                   capabilities=?, app_version=?, models_json=?
+                   capabilities=?, app_version=?, models_json=?,
+                   platform=COALESCE(NULLIF(?, ''), platform),
+                   device_class=COALESCE(NULLIF(?, ''), device_class),
+                   hardware_json=CASE WHEN ?!='' THEN ? ELSE hardware_json END,
+                   backends_json=CASE WHEN ?!='' THEN ? ELSE backends_json END
                    WHERE worker_id=?""",
                 (data.device_name, data.npu.chipset, data.npu.vendor, data.npu.driver,
                  data.npu.api_level, data.npu.compute_units, data.npu.max_memory_mb,
                  data.android_version, payout, secret_hash, now, data.battery_pct,
-                 int(data.charging), caps_json, data.app_version or "", models_json, worker_id),
+                 int(data.charging), caps_json, data.app_version or "", models_json,
+                 data.platform or "", data.device_class or "",
+                 json.dumps(data.hardware) if data.hardware else "", json.dumps(data.hardware) if data.hardware else "",
+                 json.dumps(data.backends) if data.backends else "", json.dumps(data.backends) if data.backends else "",
+                 worker_id),
             )
         else:
             worker_id = uuid.uuid4().hex[:8]
             token = uuid.uuid4().hex
             caps_json = json.dumps(sorted({c.strip().lower() for c in data.capabilities if c.strip()}))
-            models_json = json.dumps(data.models or {}, separators=(",", ":"))
+            models_json = json.dumps(data.models if data.models is not None else {}, separators=(",", ":"))
             c.execute(
                 """INSERT INTO workers
                    (worker_id, device_id, device_name, chipset, vendor, driver, api_level,
                     compute_units, max_memory_mb, android_version, payout_address, api_token,
                     device_secret_hash, registered_at, last_seen, status, battery_pct, charging,
-                    capabilities, app_version, models_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    capabilities, app_version, models_json, platform, device_class, hardware_json, backends_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (worker_id, data.device_id, data.device_name, data.npu.chipset, data.npu.vendor,
                  data.npu.driver, data.npu.api_level, data.npu.compute_units, data.npu.max_memory_mb,
                  data.android_version, payout, token, secret_hash, now, now, "IDLE",
-                 data.battery_pct, int(data.charging), caps_json, data.app_version or "", models_json),
+                 data.battery_pct, int(data.charging), caps_json, data.app_version or "", models_json,
+                 data.platform or "", data.device_class or "",
+                 json.dumps(data.hardware) if data.hardware else "",
+                 json.dumps(data.backends) if data.backends else ""),
             )
         c.commit()
     return {
@@ -391,12 +428,20 @@ def heartbeat(data: HeartbeatIn, allow_legacy: bool = False) -> dict[str, Any]:
             """UPDATE workers SET last_seen=?, battery_pct=?, charging=?, status=? WHERE worker_id=?""",
             (now, data.battery_pct, int(data.charging), data.status or "IDLE", data.worker_id),
         )
-        if data.capabilities or data.app_version or data.models:
+        if data.capabilities or data.app_version or data.models or data.platform or data.device_class or data.hardware or data.backends:
             caps_json = json.dumps(sorted({c.strip().lower() for c in data.capabilities if c.strip()}))
-            models_json = json.dumps(data.models or {}, separators=(",", ":"))
+            models_json = json.dumps(data.models if data.models is not None else {}, separators=(",", ":"))
             c.execute(
-                "UPDATE workers SET capabilities=?, app_version=?, models_json=? WHERE worker_id=?",
-                (caps_json, data.app_version or "", models_json, data.worker_id),
+                """UPDATE workers SET capabilities=?, app_version=?, models_json=?,
+                   platform=COALESCE(NULLIF(?, ''), platform),
+                   device_class=COALESCE(NULLIF(?, ''), device_class),
+                   hardware_json=CASE WHEN ?!='' THEN ? ELSE hardware_json END,
+                   backends_json=CASE WHEN ?!='' THEN ? ELSE backends_json END
+                   WHERE worker_id=?""",
+                (caps_json, data.app_version or "", models_json, data.platform or "", data.device_class or "",
+                 json.dumps(data.hardware) if data.hardware else "", json.dumps(data.hardware) if data.hardware else "",
+                 json.dumps(data.backends) if data.backends else "", json.dumps(data.backends) if data.backends else "",
+                 data.worker_id),
             )
         c.execute(
             """INSERT INTO heartbeats (worker_id, ts, battery_pct, charging, cpu_load, npu_load, memory_used_mb, status)
@@ -456,6 +501,26 @@ def create_job(data: JobIn) -> dict[str, Any]:
     return {"job_id": job_id, "accepted": True, "estimated_workers": n, "total_tasks": n}
 
 
+def _caps_match(raw: Any, worker_caps: set[str]) -> bool:
+    """All required capability groups must be satisfied; `a|b` means either."""
+    if isinstance(raw, list):
+        items = [str(x).strip().lower() for x in raw if str(x).strip()]
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            return True
+        try:
+            val = json.loads(text)
+            items = [str(x).strip().lower() for x in val if str(x).strip()] if isinstance(val, list) else [text.lower()]
+        except Exception:
+            items = [x.strip().lower() for x in text.split(",") if x.strip()]
+    for req in items:
+        alts = [a.strip() for a in req.split("|") if a.strip()]
+        if alts and not any(a in worker_caps for a in alts):
+            return False
+    return True
+
+
 def _caps_set(raw: Any) -> set[str]:
     if not raw:
         return set()
@@ -498,6 +563,9 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
             raise PermissionError("Invalid worker token")
         now = _now()
         worker_caps = _caps_set(row["capabilities"] if "capabilities" in row.keys() else "")
+        worker_model_pairs, worker_model_ids = llm.parse_models_for_worker(
+            row["models_json"] if "models_json" in row.keys() else ""
+        )
         # Claim atomically: one task can never be handed to two workers.
         c.execute("BEGIN IMMEDIATE")
         stale = c.execute(
@@ -526,9 +594,16 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
         ).fetchall()
         chosen = None
         for task in candidates:
-            req = _caps_set(task["required_caps"])
-            if req and not req.issubset(worker_caps):
+            if not _caps_match(task["required_caps"] if "required_caps" in task.keys() else "", worker_caps):
                 continue
+            req_mid = (task["model_id"] or "").lower() if "model_id" in task.keys() and task["model_id"] else ""
+            req_sha = (task["model_sha256"] or "").lower() if "model_sha256" in task.keys() and task["model_sha256"] else ""
+            if req_mid:
+                if req_sha:
+                    if (req_mid, req_sha) not in worker_model_pairs:
+                        continue
+                elif req_mid not in worker_model_ids:
+                    continue
             deps_raw = task["depends_on"] or ""
             if deps_raw:
                 try:
@@ -635,6 +710,8 @@ def _verify_result(job_type: str, payload_b64: str, raw: bytes) -> tuple[int, st
         return 0, result_sha, "no expected_top1 in payload"
     if job_type == documents.DOC_JOB_TYPE:
         return documents.verify_document_result(payload_b64, raw)
+    if job_type == llm.LLM_JOB_TYPE:
+        return llm.verify_llm_result(payload_b64, raw)
     return 0, result_sha, ""
 
 
@@ -670,7 +747,7 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
                 verified, result_sha, verification_error = _verify_result(
                     job_type, task["payload_b64"] or "", raw
                 )
-                if job_type in ("MATMUL_I32", "INFERENCE", documents.DOC_JOB_TYPE) and not verified:
+                if job_type in ("MATMUL_I32", "INFERENCE", documents.DOC_JOB_TYPE, llm.LLM_JOB_TYPE) and not verified:
                     ok = False
                     error = verification_error or "verification failed"
                 elif REQUIRE_VERIFIED and not verified:
@@ -680,7 +757,7 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
                 ok = False
                 error = f"result rejected: {exc}"
                 verification_error = str(exc)
-        elif ok and job_type == documents.DOC_JOB_TYPE:
+        elif ok and job_type in (documents.DOC_JOB_TYPE, llm.LLM_JOB_TYPE):
             ok = False
             error = "result required for verification"
             verification_error = error
@@ -701,9 +778,26 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
         else:
             c.execute("UPDATE jobs SET failed = failed + 1 WHERE job_id=?", (data.job_id,))
         job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
-        if job_type != documents.DOC_JOB_TYPE and job and job["completed"] + job["failed"] >= job["total_tasks"]:
+        task_weight = 1.0
+        meta = {"backend": "", "platform": "", "gpu_name": ""}
+        if job_type == llm.LLM_JOB_TYPE and result_b64:
+            try:
+                meta = llm.result_meta(base64.b64decode(result_b64))
+                weights = json.loads(job["backend_weights"] or "{}") if job else {}
+                task_weight = float(weights.get(meta["backend"], llm.DEFAULT_BACKEND_WEIGHTS.get(meta["backend"], 0.5)))
+            except Exception:
+                meta = {"backend": "cpu", "platform": "", "gpu_name": ""}
+                task_weight = 0.5
+        if job_type != documents.DOC_JOB_TYPE and job_type != llm.LLM_JOB_TYPE and job and job["completed"] + job["failed"] >= job["total_tasks"]:
             state = "COMPLETE" if job["failed"] == 0 else "FAILED"
             c.execute("UPDATE jobs SET state=?, completed_at=? WHERE job_id=?", (state, now, data.job_id))
+        if job_type == llm.LLM_JOB_TYPE:
+            c.execute(
+                "UPDATE tasks SET backend=?, platform=?, gpu_name=?, weight=? WHERE task_id=?",
+                (meta["backend"], meta["platform"], meta["gpu_name"], task_weight, data.task_id),
+            )
+            if meta["backend"]:
+                c.execute("UPDATE workers SET last_backend=? WHERE worker_id=?", (meta["backend"], data.worker_id))
         if ok and (not REQUIRE_VERIFIED or verified):
             c.execute(
                 """INSERT INTO usage_daily (worker_id, date, tasks_completed, compute_ms)
@@ -713,14 +807,18 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
                      compute_ms = compute_ms + excluded.compute_ms""",
                 (data.worker_id, _today(), data.compute_time_ms),
             )
-            reward_amount = _accrue_task_reward(c, row, data)
-            if job_type == documents.DOC_JOB_TYPE and reward_amount and reward_amount > 0:
+            reward_amount = _accrue_task_reward(c, row, data, task_weight)
+            if job_type in (documents.DOC_JOB_TYPE, llm.LLM_JOB_TYPE) and reward_amount and reward_amount > 0:
                 c.execute(
                     "UPDATE jobs SET budget_spent = ROUND(budget_spent + ?, 6) WHERE job_id=?",
                     (reward_amount, data.job_id),
                 )
         if job_type == documents.DOC_JOB_TYPE:
             documents.on_task_terminal(c, data.job_id)
+            job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
+            job_complete = bool(job and job["state"] in ("COMPLETE", "PARTIAL", "FAILED"))
+        elif job_type == llm.LLM_JOB_TYPE:
+            llm.on_task_terminal(c, data.job_id)
             job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
             job_complete = bool(job and job["state"] in ("COMPLETE", "PARTIAL", "FAILED"))
         else:
@@ -735,8 +833,8 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
     }
 
 
-def _accrue_task_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: ResultIn) -> float:
-    handled, amount = company.accrue_company_reward(c, worker, data)
+def _accrue_task_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: ResultIn, weight: float = 1.0) -> float:
+    handled, amount = company.accrue_company_reward(c, worker, data, weight)
     if handled:
         return float(amount or 0.0)
     address = worker["payout_address"]
@@ -747,13 +845,13 @@ def _accrue_task_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Result
         (worker["worker_id"], _today()),
     ).fetchone()["s"]
     remaining = max(0.0, DAILY_CAP - float(today_total or 0))
-    amount = math.floor(min(REWARD_TASK, remaining) * 100 + 1e-9) / 100
+    amount = math.floor(min(REWARD_TASK * max(0.0, float(weight or 1.0)), remaining) * 100 + 1e-9) / 100
     if amount <= 0:
         return 0.0
     c.execute(
-        """INSERT INTO reward_ledger (worker_id, payout_address, kind, amount, job_id, task_id, status, created_at)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (worker["worker_id"], address, "task", amount, data.job_id, data.task_id, "pending", _iso()),
+        """INSERT INTO reward_ledger (worker_id, payout_address, kind, amount, job_id, task_id, status, created_at, weight)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (worker["worker_id"], address, "task", amount, data.job_id, data.task_id, "pending", _iso(), round(float(weight or 1.0), 4)),
     )
     return amount
 
@@ -791,6 +889,18 @@ def list_workers() -> list[dict[str, Any]]:
             item.pop("api_token", None)
             item.pop("device_id", None)
             item.pop("device_secret_hash", None)
+            try:
+                item["hardware"] = json.loads(r["hardware_json"]) if r["hardware_json"] else {}
+            except Exception:
+                item["hardware"] = {}
+            try:
+                item["backends"] = json.loads(r["backends_json"]) if r["backends_json"] else []
+            except Exception:
+                item["backends"] = []
+            try:
+                item["models"] = json.loads(r["models_json"]) if r["models_json"] else {}
+            except Exception:
+                item["models"] = {}
             out.append({
                 **item,
                 "online": (now - float(r["last_seen"] or 0)) < ONLINE_SECONDS,
@@ -1093,6 +1203,60 @@ def register_routes(app: FastAPI) -> None:
             data = data.model_copy(update={"company_slug": slug})
         return create_job(data)
 
+    @app.get("/api/models")
+    def api_models():
+        return {"models": llm.list_models()}
+
+    @app.get("/api/models/{model_id}")
+    def api_model(model_id: str):
+        m = llm.get_model(model_id)
+        if not m:
+            raise HTTPException(status_code=404, detail="Model not found")
+        return m
+
+    @app.post("/api/models/sync")
+    def api_models_sync(request: Request, payload: dict = Body(...)):
+        _admin(request)
+        try:
+            return llm.sync_manifest(payload)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/models")
+    def api_register_model(request: Request, payload: dict = Body(...)):
+        if _is_admin(request):
+            try:
+                return llm.register_model(payload, source="admin", status="active")
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        slug = str(payload.get("company_slug") or "").strip().lower()
+        _require_company_or_admin(request, slug)
+        try:
+            m = llm.register_model(payload, source="custom:" + slug, status="pending")
+            return {"model": m, "status": "pending", "note": "Waiting for admin approval before jobs can target it"}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/models/{model_id}/approve")
+    def api_approve_model(request: Request, model_id: str, payload: dict = Body(default={})):
+        _admin(request)
+        try:
+            return llm.set_model_status(model_id, str((payload or {}).get("status") or "active"))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/jobs/llm")
+    def api_create_llm_job(request: Request, data: LLMJobIn):
+        slug = _require_company_or_admin(request, data.company_slug)
+        try:
+            return llm.create_llm_job(data, slug, submitter="desktop-web")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/tracker/backend-stats")
+    def api_backend_stats():
+        return llm.backend_stats()
+
     @app.post("/api/jobs/doc")
     def api_create_doc_job(
         request: Request,
@@ -1145,7 +1309,7 @@ def register_routes(app: FastAPI) -> None:
         _admin(request)
         include = request.query_params.get("include_data") in ("1", "true", "yes")
         cols = ("task_id,job_id,status,assigned_worker,compute_time_ms,error,"
-                "result_sha256,result_bytes,verified,verification_error")
+                "result_sha256,result_bytes,verified,verification_error,backend,platform,weight,model_id")
         if include:
             cols += ",result_b64"
         with connect() as c:
@@ -1159,7 +1323,7 @@ def register_routes(app: FastAPI) -> None:
         _admin(request)
         include = request.query_params.get("include_data") in ("1", "true", "yes")
         cols = ("task_id,job_id,status,assigned_worker,compute_time_ms,error,"
-                "result_sha256,result_bytes,verified,verification_error")
+                "result_sha256,result_bytes,verified,verification_error,backend,platform,weight,model_id")
         if include:
             cols += ",result_b64"
         with connect() as c:

@@ -377,7 +377,7 @@ def worker_company_ids(c: sqlite3.Connection, worker_id: str) -> list[str]:
     return ids
 
 
-def accrue_company_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Any) -> tuple[bool, float]:
+def accrue_company_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Any, weight: float = 1.0) -> tuple[bool, float]:
     """Accrue a task reward for a company pool.
 
     Returns (handled, amount). ``handled`` is True when the task belongs to a
@@ -408,6 +408,7 @@ def accrue_company_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Any)
     rate = float(company["reward_task"] or 0)
     if job["reward_per_task"] is not None:
         rate = float(job["reward_per_task"] or 0)
+    rate = rate * max(0.0, float(weight or 1.0))
     decimals = max(0, min(int(company["coin_decimals"] or 2), 18))
     scale = 10 ** decimals
     amount = math.floor(min(rate, remaining) * scale + 1e-9) / scale
@@ -416,11 +417,11 @@ def accrue_company_reward(c: sqlite3.Connection, worker: sqlite3.Row, data: Any)
     c.execute(
         """INSERT INTO reward_ledger
            (worker_id, payout_address, kind, amount, job_id, task_id, status,
-            created_at, company_id, asset_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            created_at, company_id, asset_id, weight)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (worker["worker_id"], address, "task", amount, data.job_id, data.task_id,
          "pending", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-         company["company_id"], company["asset_id"]),
+         company["company_id"], company["asset_id"], round(float(weight or 1.0), 4)),
     )
     return True, amount
 
