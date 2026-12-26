@@ -780,18 +780,21 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
         job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
         task_weight = 1.0
         meta = {"backend": "", "platform": "", "gpu_name": ""}
-        if job_type == llm.LLM_JOB_TYPE and result_b64:
+        if job_type in (llm.LLM_JOB_TYPE, documents.DOC_JOB_TYPE) and result_b64:
             try:
                 meta = llm.result_meta(base64.b64decode(result_b64))
-                weights = json.loads(job["backend_weights"] or "{}") if job else {}
-                task_weight = float(weights.get(meta["backend"], llm.DEFAULT_BACKEND_WEIGHTS.get(meta["backend"], 0.5)))
+                if job_type == llm.LLM_JOB_TYPE:
+                    weights = json.loads(job["backend_weights"] or "{}") if job else {}
+                    task_weight = float(weights.get(meta["backend"], llm.DEFAULT_BACKEND_WEIGHTS.get(meta["backend"], 0.5)))
+                else:
+                    task_weight = 1.0
             except Exception:
                 meta = {"backend": "cpu", "platform": "", "gpu_name": ""}
-                task_weight = 0.5
-        if job_type != documents.DOC_JOB_TYPE and job_type != llm.LLM_JOB_TYPE and job and job["completed"] + job["failed"] >= job["total_tasks"]:
+                task_weight = 0.5 if job_type == llm.LLM_JOB_TYPE else 1.0
+        if job_type not in (documents.DOC_JOB_TYPE, llm.LLM_JOB_TYPE) and job and job["completed"] + job["failed"] >= job["total_tasks"]:
             state = "COMPLETE" if job["failed"] == 0 else "FAILED"
             c.execute("UPDATE jobs SET state=?, completed_at=? WHERE job_id=?", (state, now, data.job_id))
-        if job_type == llm.LLM_JOB_TYPE:
+        if job_type in (llm.LLM_JOB_TYPE, documents.DOC_JOB_TYPE):
             c.execute(
                 "UPDATE tasks SET backend=?, platform=?, gpu_name=?, weight=? WHERE task_id=?",
                 (meta["backend"], meta["platform"], meta["gpu_name"], task_weight, data.task_id),

@@ -371,3 +371,14 @@ See [`DOCUMENT_JOBS.md`](DOCUMENT_JOBS.md) for the full manual.
 - `GET/POST /api/companies/{slug}/storage-credits` (company token / admin token) — BATCH prepaid storage-credit ledger (charging disabled).
 
 Worker register/heartbeat now accept `capabilities` (list), `app_version`, and `models`. Document content is purged after 72 hours; tracker metadata/ledger is permanent.
+
+
+## Desktop / LLM endpoints (2026-12-26)
+
+- `GET /api/models`, `GET /api/models/{id}` — model catalog.
+- `POST /api/models` — company (pending) or admin (active) manifest registration; `POST /api/models/sync` admin import; `POST /api/models/{id}/approve` admin.
+- `POST /api/jobs/llm` — `LLM_GENERATE` jobs (model_id, prompt, system_prompt, max_tokens, temperature, top_p, backend_weights).
+- `GET /api/tracker/backend-stats` — tasks/workers by backend, platform, device class and model.
+- Worker register/heartbeat accept `platform`, `device_class`, `hardware`, `backends`, and `models[]` list.
+- Document map tasks accept either `ocr_mlkit` (Android) or `ocr_tesseract` (Desktop) plus `pdf_render`.
+See [DESKTOP_WORKER.md](DESKTOP_WORKER.md).
