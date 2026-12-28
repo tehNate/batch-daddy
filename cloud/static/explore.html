@@ -21,8 +21,9 @@ main{max-width:1160px;margin:0 auto;padding:22px 18px 50px}h1{font-size:24px;mar
 <main>
 <h1>BatchBay</h1><p class="sub">Joinable batch projects, company pools and ModelDock models. Add projects to your cart/queue and redeem private invite codes in BatchDaddy Desktop or NPU King.</p>
 <div class="note">Private projects are unlisted — owners share an invite code (<code>BD-XXXX-XXXX</code>). Redeem it in the app's <b>Projects</b> tab: worker credentials are required to join and pull tasks. Payments: none — workers earn the pool's BATCH/company-coin rewards.</div>
-<div class="filters"><input id="q" placeholder="Search projects…"><select id="pool"><option value="">All pools</option></select><select id="vis"><option value="">Any visibility</option><option value="public">Public</option><option value="pool">Pool</option></select><button onclick="loadAll()" style="background:#1c2330;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 12px;cursor:pointer">Refresh</button></div>
+<div class="filters"><input id="q" placeholder="Search projects…"><select id="cat"><option value="">All job types</option></select><select id="pool"><option value="">All pools</option></select><select id="vis"><option value="">Any visibility</option><option value="public">Public</option><option value="pool">Pool</option></select><button onclick="loadAll()" style="background:#1c2330;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 12px;cursor:pointer">Refresh</button></div>
 <h2>Projects</h2><div id="projects" class="grid"><div class="empty">Loading…</div></div>
+<h2>Top contributors</h2><div id="leaderboard" class="grid"><div class="empty">Loading…</div></div>
 <h2>Pools</h2><div id="pools" class="grid"><div class="empty">Loading…</div></div>
 <h2>ModelDock models</h2><div id="models" class="grid"><div class="empty">Loading…</div></div>
 </main>
@@ -33,13 +34,13 @@ async function api(p){const r=await fetch(p);if(!r.ok)throw new Error('HTTP '+r.
 function visTag(v){return `<span class="tag ${v==='public'?'green':v==='pool'?'blue':''}">${esc(v)}</span>`;}
 function renderProjects(res){const el=$('projects');const list=res.projects||[];if(!list.length){el.innerHTML='<div class="empty">No published projects yet.</div>';return;}
  el.innerHTML=list.map(p=>{const pct=p.expected_total?Math.min(100,Math.round(100*(p.tasks_done||0)/p.expected_total)):0;return `<div class="card"><h3>${esc(p.title)}</h3>
- <div>${visTag(p.visibility)}<span class="tag">${esc(p.join_policy)}</span>${p.category?`<span class="tag gold">${esc(p.category)}</span>`:''}</div>
+ <div>${visTag(p.visibility)}<span class="tag">${esc(p.join_policy)}</span>${p.category?`<span class="tag gold">${esc(p.category)}</span>`:''}${p.automation_mode?`<span class="tag">${esc(p.automation_mode)}</span>`:''}</div>
  <div class="meta">${esc(p.summary||'').slice(0,220)}</div>
  <div class="meta">Pool: <b>${esc(p.pool_name||p.pool_slug||'—')}</b> · ${p.join_policy==='open'?'Open join':p.join_policy==='approval'?'Owner approval':'Invite code'}</div>
  <div class="meta">Reward: <b style="color:var(--gold)">${fmt(p.reward_per_task)} ${esc(p.coin_symbol||'BATCH')}</b>/task · ${p.tasks_done||0}✓ / ${p.tasks_total||0} tasks${p.members_active?` · ${p.members_active} member(s)`:''}</div>
  <div class="bar"><i style="width:${pct}%"></i></div>
  <div class="meta">status: ${esc(p.status)} · ${p.stage_count||0} stage(s)${p.members_pending?` · ${p.members_pending} pending request(s)`:''}</div>
- <div class="meta">id <code>${esc(p.id)}</code></div></div>`;}).join('');}
+ <div class="meta">id <code>${esc(p.id)}</code>${p.owner_handle?` · by <a href="/profile/${esc(p.owner_handle)}" style="color:var(--blue)">@${esc(p.owner_handle)}</a>`:''}</div></div>`;}).join('');}
 function renderPools(res){const el=$('pools');const list=res.pools||[];if(!list.length){el.innerHTML='<div class="empty">No active pools.</div>';return;}
  el.innerHTML=list.map(p=>`<div class="card"><h3>${esc(p.name)}</h3><div class="tag blue">${esc(p.slug)}</div> <div class="meta">${esc(p.coin_symbol)} #${esc(p.asset_id)} (${esc(p.network)}) · reward ${fmt(p.reward_task)}/task · cap ${fmt(p.daily_cap)}/day</div>
  <div class="meta">Workers: ${p.workers_active||0} · published projects: ${p.open_projects||0}</div><div class="meta">Join via app (Projects → Pools) or <code>POST /api/companies/${esc(p.slug)}/join</code> with worker credentials + SSO payout address.</div></div>`).join('');}
@@ -52,5 +53,6 @@ async function loadAll(){const qs=new URLSearchParams();if($('q').value.trim())q
  try{renderProjects(await api('/api/market/projects?'+qs));}catch(e){$('projects').innerHTML=`<div class="err">${esc(e.message)}</div>`;}
  try{const pools=await api('/api/market/pools');renderPools(pools);const sel=$('pool');const cur=sel.value;sel.innerHTML='<option value="">All pools</option>'+pools.pools.map(p=>`<option value="${esc(p.slug)}">${esc(p.name)}</option>`).join('');sel.value=cur;}catch(e){$('pools').innerHTML=`<div class="err">${esc(e.message)}</div>`;}
  try{renderModels(await api('/api/modeldock/models?limit=60'));}catch(e){$('models').innerHTML=`<div class="err">${esc(e.message)}</div>`;}}
-$('q').addEventListener('keydown',e=>{if(e.key==='Enter')loadAll();});$('pool').onchange=loadAll;$('vis').onchange=loadAll;loadAll();
+$('q').addEventListener('keydown',e=>{if(e.key==='Enter')loadAll();});$('pool').onchange=loadAll;$('vis').onchange=loadAll;$('cat').onchange=loadAll;
+(async()=>{try{const cs=await api('/api/market/categories');$('cat').innerHTML='<option value="">All job types</option>'+cs.categories.map(c=>`<option value="${esc(c.slug)}">${esc(c.label)}</option>`).join('');}catch(_){}loadAll();})();
 </script></body></html>

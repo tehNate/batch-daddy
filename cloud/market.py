@@ -149,6 +149,8 @@ def resolve_identity(request: Request, company_slug: str = "", body: Optional[di
             return None
         raise
     ident.setdefault("kind", ident.get("owner_type"))
+    if ident.get("kind") == "account" and not ident.get("account_id"):
+        ident["account_id"] = ident.get("owner_id")
     ident.setdefault("company_ids", [])
     if not ident.get("company_slugs"):
         ident["company_slugs"] = {ident["company_slug"]} if ident.get("company_slug") else set()
@@ -234,6 +236,14 @@ def project_card(c: sqlite3.Connection, p: sqlite3.Row, ident: Optional[dict[str
         joined = True
         membership_status = "owner"
     reward = float(comp["reward_task"] or 0.0) if comp else 0.0
+    owner_handle = ""
+    if p["owner_type"] == "account":
+        try:
+            pr = c.execute("SELECT handle FROM profiles WHERE account_id=?", (p["owner_id"],)).fetchone()
+            if pr:
+                owner_handle = pr["handle"]
+        except Exception:
+            owner_handle = ""
     card = {
         "id": p["id"],
         "title": p["title"],
@@ -246,8 +256,10 @@ def project_card(c: sqlite3.Connection, p: sqlite3.Row, ident: Optional[dict[str
         "company_slug": p["company_slug"] or "",
         "company_name": comp["name"] if comp else "",
         "category": (p["category"] or "") if "category" in p.keys() else "",
+        "automation_mode": (p["automation_mode"] or "one_shot") if "automation_mode" in p.keys() else "one_shot",
         "tags": [t for t in ((p["tags"] or "") if "tags" in p.keys() else "").split(",") if t],
         "owner_type": p["owner_type"],
+        "owner_handle": owner_handle,
         "coin_symbol": comp["coin_symbol"] if comp else "BATCH",
         "reward_per_task": round(reward, 4),
         "estimated_remaining_reward": round(reward * max(0, expected_total - int(tc["done"] or 0)), 4),
@@ -324,8 +336,11 @@ def list_market(ident: Optional[dict[str, Any]], q: str = "", pool: str = "", vi
                 continue
             if pool and pool_slug != pool:
                 continue
-            if category and (p["category"] or "").lower() != category.lower():
-                continue
+            if category:
+                import profiles as _profiles
+                want_cat = _profiles.resolve_category(category) or category.lower()
+                if (p["category"] or "").lower() != want_cat:
+                    continue
             if q:
                 hay = (p["title"] + " " + (p["summary"] or "") + " " + (p["category"] or "") + " " + (p["tags"] or "") + " " + p["id"]).lower()
                 if q.lower() not in hay:
@@ -407,7 +422,18 @@ def publish_project(ident: dict[str, Any], project_id: str, body: dict[str, Any]
             comp = c.execute("SELECT * FROM companies WHERE slug=?", (pool_slug,)).fetchone()
             if not comp or comp["status"] != "active":
                 raise HTTPException(status_code=400, detail="pool_slug must be an active company")
-        category = str(body.get("category") if body.get("category") is not None else (proj["category"] if "category" in proj.keys() else ""))[:60].strip().lower()
+        import profiles as _profiles
+        raw_cat = body.get("category") if body.get("category") is not None else (proj["category"] if "category" in proj.keys() else "")
+        category = _profiles.resolve_category(raw_cat) or ""
+        if str(raw_cat or "").strip() and not category:
+            raise HTTPException(status_code=400, detail="category must be one of " + ", ".join(c["slug"] for c in _profiles.JOB_CATEGORIES))
+        if not category:
+            category = (proj["category"] if "category" in proj.keys() else "") or "general_inference"
+            if category not in [c["slug"] for c in _profiles.JOB_CATEGORIES]:
+                category = _profiles.resolve_category(category) or "general_inference"
+        amode = str(body.get("automation_mode") if body.get("automation_mode") is not None else (proj["automation_mode"] if "automation_mode" in proj.keys() else "one_shot")).strip().lower()
+        if amode not in _profiles.AUTOMATION_MODES:
+            raise HTTPException(status_code=400, detail="automation_mode must be one of " + ", ".join(_profiles.AUTOMATION_MODES))
         tags = ",".join(t.strip().lower() for t in str(body.get("tags") or (proj["tags"] if "tags" in proj.keys() else "") or "").replace(";", ",").split(",") if t.strip())[:300]
         try:
             max_workers = max(0, min(int(body.get("max_workers") if body.get("max_workers") is not None else (proj["max_workers"] or 0)), 1000))
@@ -419,8 +445,8 @@ def publish_project(ident: dict[str, Any], project_id: str, body: dict[str, Any]
             published_at = now
         c.execute(
             """UPDATE projects SET visibility=?, join_policy=?, pool_slug=?, category=?, tags=?,
-               max_workers=?, published_at=?, unpublished_at=NULL, updated_at=? WHERE id=?""",
-            (visibility, join_policy, pool_slug, category, tags, max_workers, published_at, now, project_id),
+               max_workers=?, automation_mode=?, published_at=?, unpublished_at=NULL, updated_at=? WHERE id=?""",
+            (visibility, join_policy, pool_slug, category, tags, max_workers, amode, published_at, now, project_id),
         )
         c.commit()
         p = c.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()

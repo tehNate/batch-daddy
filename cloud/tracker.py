@@ -38,6 +38,7 @@ import documents
 import llm
 import market
 import modeldock
+import profiles
 import projects
 
 DB_PATH = os.environ.get("BATCHDADDY_DB", "/opt/batchdaddy/tracker.db")
@@ -253,6 +254,7 @@ def init_db() -> None:
     chat.ensure_schema(c)
     projects.ensure_schema(c)
     market.ensure_schema(c)
+    profiles.ensure_schema(c)
     modeldock.ensure_schema()
     with connect() as c:
         try:
@@ -393,6 +395,8 @@ class JobIn(BaseModel):
     reward_amount: Optional[float] = None
     idempotency_key: str = ""
     instructions: str = ""
+    category: str = ""
+    automation_mode: str = "one_shot"
 
 
 class FeedIn(BaseModel):
@@ -723,6 +727,11 @@ def create_job(data: JobIn) -> dict[str, Any]:
              plan["instructions"], int(plan["feed_enabled"]), data.payload_b64,
              data.input_b64, plan["timeout_s"], plan["max_attempts"]),
         )
+        jcat = profiles.resolve_category(data.category) or profiles.default_category_for_job_type(plan["job_type"])
+        amode = str(data.automation_mode or "one_shot").strip().lower()
+        if amode not in profiles.AUTOMATION_MODES:
+            amode = "one_shot"
+        c.execute("UPDATE jobs SET category=?, automation_mode=? WHERE job_id=?", (jcat, amode, job_id))
         caps_json = json.dumps(plan["required_caps"])
         for i in range(n):
             tid = f"{job_id}-{i}"
@@ -743,6 +752,7 @@ def create_job(data: JobIn) -> dict[str, Any]:
         "open_to_all": plan["open_to_all"], "unlimited": plan["unlimited"],
         "reward_once_per_account": plan["reward_once_per_account"],
         "reward_amount": plan["reward_amount"], "required_caps": plan["required_caps"],
+        "category": jcat, "automation_mode": amode,
         "company_slug": company_row["slug"] if company_row else company.DEFAULT_COMPANY,
     }
 
@@ -1862,7 +1872,7 @@ def register_routes(app: FastAPI) -> None:
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "service": "batchdaddy-tracker", "version": os.environ.get("BATCHDADDY_VERSION", "0.6.0"),
+        return {"status": "ok", "service": "batchdaddy-tracker", "version": os.environ.get("BATCHDADDY_VERSION", "0.7.0"),
                 "asset_id": ASSET_ID or None, "time": _iso()}
 
     @app.post("/api/worker/register")
@@ -2317,4 +2327,5 @@ def register_routes(app: FastAPI) -> None:
     chat.register_routes(app)
     projects.register_routes(app)
     market.register_routes(app)
+    profiles.register_routes(app)
     modeldock.register_routes(app)

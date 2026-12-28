@@ -423,6 +423,19 @@ Full guide: [`BATCHBAY_MODELDOCK.md`](BATCHBAY_MODELDOCK.md). Web: `https://batc
   `POST /api/modeldock/uploads/{id}/complete`, `POST /api/modeldock/versions/{id}/publish`,
   `GET /api/modeldock/files/{file_id}`. Own SQLite DB + 110 disk storage; public/pool/private visibility.
 
+## BatchDaddy profiles, ratings & job types (2026-12-28, v0.7.0)
+
+Full guide: [`PROFILES_RATINGS.md`](PROFILES_RATINGS.md).
+
+- `GET /api/market/categories` — 12 job-type categories (OCR, Research, Data Compilation, Crawling, Data
+  Extraction, Summarization, Classification, Translation, Model Evaluation, Model Training, General
+  Inference, Compute Benchmark) + automation modes (one_shot/standing/scheduled/crawler).
+- Jobs/projects/BatchPlans: `category` + `automation_mode` (validated; aliases resolved).
+- Profiles: `GET /api/profile/me`, `PUT /api/profile`, `GET /api/profiles/{handle}`, web `/profile` and
+  `/profile/{handle}`. Linked to CoCo accounts; workers registered with `account_token` roll up to it.
+- Ratings: `POST /api/ratings` (project/job owner; `{project_id|job_id, worker_id, score 1..5, tags?, comment?}`);
+  smoothed per category and per model hash (custom models flagged); leaderboard `GET /api/market/leaderboard`.
+
 ## Desktop / LLM endpoints (2026-12-26)
 
 - `GET /api/models`, `GET /api/models/{id}` — model catalog.

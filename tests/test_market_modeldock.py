@@ -222,13 +222,14 @@ def test_owner_team_access_public_approval_pool_and_queue_priority():
     w1, t1 = _worker("w1", BOB)
     p2 = _deploy_project(client, owner_auth, "Public open", ["p2-task"])
     r = client.post(f"/api/projects/{p2['id']}/publish", headers=owner_auth,
-                    json={"visibility": "public", "join_policy": "open", "category": "summaries", "tags": "nlp, demo"})
+                    json={"visibility": "public", "join_policy": "open", "category": "summarization", "tags": "nlp, demo"})
     assert r.status_code == 200, r.text
     pub = r.json()["project"]
-    assert pub["visibility"] == "public" and pub["published"] is True and pub["category"] == "summaries"
+    assert pub["visibility"] == "public" and pub["published"] is True and pub["category"] == "summarization"
+    assert pub["automation_mode"] == "standing"
     listing = client.get("/api/market/projects").json()["projects"]
     assert any(p["id"] == p2["id"] and p["reward_per_task"] == 0.25 for p in listing)
-    assert any(p["id"] == p2["id"] for p in client.get("/api/market/projects?q=public&category=summaries&pool=batchdaddy-mainnet").json()["projects"])
+    assert any(p["id"] == p2["id"] for p in client.get("/api/market/projects?q=public&category=summarization&pool=batchdaddy-mainnet").json()["projects"])
     assert all(p["id"] != p2["id"] for p in client.get("/api/market/projects?q=nope").json()["projects"])
     r = client.post("/api/worker/queue", headers=_wh(w1, t1), json={"project_id": p2["id"]})
     assert r.status_code == 200 and r.json()["queued"] is True

@@ -298,10 +298,29 @@ def normalize_plan(raw: Any) -> dict[str, Any]:
         seen_ids.add(sid)
         stages.append(stage)
 
+    import profiles
+    raw_cat = raw.get("category")
+    cat = profiles.resolve_category(raw_cat) if raw_cat not in (None, "") else None
+    if raw_cat not in (None, "") and not cat:
+        raise ValueError("category must be one of " + ", ".join(c["slug"] for c in profiles.JOB_CATEGORIES))
+    if not cat:
+        cat = "ocr" if any(s["job_type"] == "DOC_OCR_ANALYZE" for s in stages) else "general_inference"
+    raw_auto = raw.get("automation_mode")
+    auto_aliases = {"batch": "one_shot", "one-shot": "one_shot", "oneshot": "one_shot", "feed": "standing",
+                    "standing_feed": "standing", "recurring": "scheduled", "crawler": "crawler"}
+    if raw_auto not in (None, ""):
+        amode = str(raw_auto).strip().lower().replace(" ", "_")
+        amode = auto_aliases.get(amode, amode)
+        if amode not in profiles.AUTOMATION_MODES:
+            raise ValueError("automation_mode must be one of " + ", ".join(profiles.AUTOMATION_MODES))
+    else:
+        amode = "standing" if any(s["mode"] == "feed" or s.get("inputs_from") for s in stages) else "one_shot"
     return {
         "version": 1,
         "title": title,
         "summary": summary,
+        "category": cat,
+        "automation_mode": amode,
         "company_slug": _s(raw.get("company_slug"), 80).lower(),
         "inputs": inputs,
         "stages": stages,
@@ -626,6 +645,9 @@ def _start_stage(project: dict[str, Any], stage: dict[str, Any], stage_row: dict
     import tracker
     pid, sid = project["id"], stage["id"]
     job_company = project["company_slug"]
+    import profiles as _profiles
+    jcat = _profiles.resolve_category(project.get("category") or "") or "general_inference"
+    amode = project.get("automation_mode") or "one_shot"
     inputs_json = json.loads(project["inputs_json"] or "{}")
     items_map = inputs_json.get("items") or {}
     files_map = inputs_json.get("files") or {}
@@ -655,7 +677,8 @@ def _start_stage(project: dict[str, Any], stage: dict[str, Any], stage_row: dict
                 )
                 made = llm.create_llm_job(llm_in, job_company, submitter="project", is_private=True)
                 with tracker.connect() as c:
-                    c.execute("UPDATE jobs SET project_id=? WHERE job_id=?", (pid, made["job_id"]))
+                    c.execute("UPDATE jobs SET project_id=?, category=?, automation_mode=? WHERE job_id=?",
+                              (pid, jcat, amode, made["job_id"]))
                     c.commit()
                 job_ids = [made["job_id"]]
                 expected = 1
@@ -688,7 +711,8 @@ def _start_stage(project: dict[str, Any], stage: dict[str, Any], stage_row: dict
                     {"key": f"{off + i}", "data": txt} for i, txt in enumerate(chunk)
                 ]})
             with tracker.connect() as c:
-                c.execute("UPDATE jobs SET is_private=1, project_id=? WHERE job_id=?", (pid, job_id))
+                c.execute("UPDATE jobs SET is_private=1, project_id=?, category=?, automation_mode=? WHERE job_id=?",
+                          (pid, jcat, amode, job_id))
                 c.commit()
             job_ids = [job_id]
             expected = len(items)
@@ -722,7 +746,8 @@ def _start_stage(project: dict[str, Any], stage: dict[str, Any], stage_row: dict
             job_ids.append(made["job_id"])
         with tracker.connect() as c:
             for jid in job_ids:
-                c.execute("UPDATE jobs SET is_private=1, project_id=? WHERE job_id=?", (pid, jid))
+                c.execute("UPDATE jobs SET is_private=1, project_id=?, category=?, automation_mode=? WHERE job_id=?",
+                          (pid, jcat, amode, jid))
             c.commit()
         expected = len(rows)
 
@@ -972,10 +997,11 @@ def create_project(identity: dict[str, Any], payload: dict[str, Any]) -> dict[st
             c.execute(
                 """INSERT INTO projects
                    (id, owner_type, owner_id, company_slug, title, summary, spec_json, inputs_json,
-                    status, stage_index, price_batch, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    status, stage_index, price_batch, category, automation_mode, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (pid, owner_type, owner_id, company_slug, plan["title"], plan["summary"],
-                 json.dumps(plan), inputs_json, "queued", 0, total, now, now),
+                 json.dumps(plan), inputs_json, "queued", 0, total,
+                 plan.get("category") or "general_inference", plan.get("automation_mode") or "one_shot", now, now),
             )
             for i, st in enumerate(plan["stages"]):
                 c.execute(
@@ -1065,6 +1091,7 @@ def get_project(identity: dict[str, Any], pid: str, include_results: bool = True
             "fee_pct": float(tariff["project_fee_pct"]),
             "visibility": proj.get("visibility") or "private",
             "join_policy": proj.get("join_policy") or "invite",
+            "automation_mode": proj.get("automation_mode") or "one_shot",
             "pool_slug": proj.get("pool_slug") or proj.get("company_slug") or "",
             "category": proj.get("category") or "",
             "tags": [t for t in (proj.get("tags") or "").split(",") if t],
