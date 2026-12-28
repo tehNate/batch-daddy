@@ -31,9 +31,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import accounts
+import chat
 import company
+import credits
 import documents
 import llm
+import projects
 
 DB_PATH = os.environ.get("BATCHDADDY_DB", "/opt/batchdaddy/tracker.db")
 ADMIN_TOKEN = os.environ.get("BATCHDADDY_ADMIN_TOKEN", "")
@@ -235,6 +238,7 @@ def init_db() -> None:
             ("timeout_s", "INTEGER DEFAULT 300"),
             ("max_attempts", "INTEGER DEFAULT 2"),
             ("feed_config", "TEXT DEFAULT ''"),
+            ("is_private", "INTEGER DEFAULT 0"),
         ]:
             if col not in job_cols:
                 c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
@@ -243,6 +247,9 @@ def init_db() -> None:
     documents.ensure_schema(c)
     llm.ensure_schema(c)
     accounts.ensure_schema(c)
+    credits.ensure_schema(c)
+    chat.ensure_schema(c)
+    projects.ensure_schema(c)
     with connect() as c:
         try:
             ensure_open_test_job(c)
@@ -1477,6 +1484,10 @@ def complete_task(data: ResultIn, allow_legacy: bool = False) -> dict[str, Any]:
             job_complete = bool(job and job["state"] in ("COMPLETE", "PARTIAL", "FAILED"))
         elif job_type == llm.LLM_JOB_TYPE and not is_unlimited:
             llm.on_task_terminal(c, data.job_id)
+            try:
+                chat.on_job_terminal(c, data.job_id)
+            except Exception as exc:
+                print(f"[chat] on_job_terminal failed for {data.job_id}: {exc}")
             job = c.execute("SELECT * FROM jobs WHERE job_id=?", (data.job_id,)).fetchone()
             job_complete = bool(job and job["state"] in ("COMPLETE", "PARTIAL", "FAILED"))
         elif is_unlimited:
@@ -1526,13 +1537,19 @@ def get_job(job_id: str) -> Optional[dict[str, Any]]:
         j = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if not j:
             return None
+        item = dict(j)
+        if int(item.get("is_private") or 0):
+            for k in ("payload_b64", "input_b64", "instructions", "system_prompt", "feed_config", "backend_weights"):
+                item.pop(k, None)
         tasks = c.execute("SELECT status, COUNT(*) AS n FROM tasks WHERE job_id=? GROUP BY status", (job_id,)).fetchall()
-        return {**dict(j), "tasks_by_status": {r["status"]: r["n"] for r in tasks}}
+        return {**item, "tasks_by_status": {r["status"]: r["n"] for r in tasks}}
 
 
 def list_jobs(limit: int = 100) -> list[dict[str, Any]]:
     with connect() as c:
-        rows = c.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        rows = c.execute(
+            "SELECT * FROM jobs WHERE COALESCE(is_private,0)=0 ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -1820,7 +1837,8 @@ def register_routes(app: FastAPI) -> None:
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "service": "batchdaddy-tracker", "asset_id": ASSET_ID or None, "time": _iso()}
+        return {"status": "ok", "service": "batchdaddy-tracker", "version": os.environ.get("BATCHDADDY_VERSION", "0.5.0"),
+                "asset_id": ASSET_ID or None, "time": _iso()}
 
     @app.post("/api/worker/register")
     def api_register(data: RegisterIn):
@@ -2092,7 +2110,11 @@ def register_routes(app: FastAPI) -> None:
         return {"jobs": list_jobs()}
 
     @app.get("/api/jobs/{job_id}")
-    def api_job(job_id: str):
+    def api_job(request: Request, job_id: str):
+        with connect() as c:
+            row = c.execute("SELECT is_private FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row and int(row["is_private"] or 0) and not _is_admin(request):
+            raise HTTPException(status_code=404, detail="Job not found")
         j = get_job(job_id)
         if not j:
             raise HTTPException(status_code=404, detail="Job not found")
@@ -2267,3 +2289,5 @@ def register_routes(app: FastAPI) -> None:
 
     company.register_routes(app, connect, _admin)
     accounts.register_routes(app, connect, _is_admin, valid_ss58)
+    chat.register_routes(app)
+    projects.register_routes(app)

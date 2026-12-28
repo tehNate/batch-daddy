@@ -80,6 +80,8 @@ def ensure_schema(c) -> None:
     ]:
         if not _has_col(c, "reward_ledger", col):
             c.execute(f"ALTER TABLE reward_ledger ADD COLUMN {col} {ddl}")
+    if not _has_col(c, "jobs", "is_private"):
+        c.execute("ALTER TABLE jobs ADD COLUMN is_private INTEGER DEFAULT 0")
     c.commit()
     seed_default_models(c)
 
@@ -300,7 +302,9 @@ def backend_weights_for(data: Any) -> dict[str, float]:
     return weights
 
 
-def create_llm_job(data: Any, company_slug: str, submitter: str = "") -> dict[str, Any]:
+def create_llm_job(data: Any, company_slug: str, submitter: str = "",
+                   reward_override: Optional[float] = None,
+                   is_private: bool = False) -> dict[str, Any]:
     import tracker
     if not company_slug:
         raise ValueError("company_slug required")
@@ -329,6 +333,8 @@ def create_llm_job(data: Any, company_slug: str, submitter: str = "") -> dict[st
         decimals = max(0, min(int(comp["coin_decimals"] or 2), 18))
         scale = 10 ** decimals
         per_task = math.floor(float(comp["reward_task"] or 0) * scale + 1e-9) / scale
+        if reward_override is not None:
+            per_task = math.floor(max(0.0, float(reward_override)) * scale + 1e-9) / scale
         reward_per_task = per_task
         budget = round(n * per_task * max_weight, 6)
         max_budget = comp["max_job_budget"]
@@ -356,11 +362,12 @@ def create_llm_job(data: Any, company_slug: str, submitter: str = "") -> dict[st
             """INSERT INTO jobs (job_id, name, job_type, priority, target_workers, state,
                total_tasks, completed, failed, submitter, created_at, company_id, reward_asset_id,
                analysis_mode, reward_per_task, budget_amount, budget_spent, budget_released,
-               model_id, model_sha256, backend_weights)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               model_id, model_sha256, backend_weights, is_private)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (job_id, data.job_name or "llm-job", LLM_JOB_TYPE, int(data.priority or 50), n, "DISPATCHING",
              n, 0, 0, submitter or None, now, comp["company_id"], int(comp["asset_id"]),
-             "llm", reward_per_task, budget, 0, 0, model_id, model_sha, json.dumps(weights)),
+             "llm", reward_per_task, budget, 0, 0, model_id, model_sha, json.dumps(weights),
+             1 if is_private else 0),
         )
         for i in range(n):
             c.execute(

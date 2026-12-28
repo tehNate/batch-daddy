@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Link device — BatchDaddy</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --dim:#8b949e; --gold:#f5c518; --green:#3fb950; --red:#f85149; --blue:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:20px; }
+  .card { width:100%; max-width:460px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px; }
+  h1 { margin:0 0 6px; font-size:22px; }
+  h1 span { color:var(--gold); }
+  p { color:var(--dim); }
+  .code { font:700 28px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:3px; text-align:center; background:var(--bg); border:1px solid var(--border); border-radius:10px; padding:14px; margin:14px 0; color:var(--gold); }
+  .btn { border:1px solid var(--border); background:#1c2330; color:var(--text); border-radius:8px; padding:10px 14px; font:inherit; cursor:pointer; }
+  .btn.primary { background:#1f6feb; border-color:#2f81f7; color:#fff; }
+  .btn:disabled { opacity:.5; cursor:not-allowed; }
+  .row { display:flex; gap:8px; align-items:center; margin-top:14px; flex-wrap:wrap; }
+  .ok { color:var(--green); }
+  .err { color:var(--red); }
+  .hidden { display:none !important; }
+  .hint { font-size:12px; }
+  a { color:var(--blue); }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Batch<span>Daddy</span> — Link device</h1>
+  <p>Approve the code shown in BatchDaddy Desktop or NPU King. The device will be linked to your CoCo account and share its BATCH chat balance.</p>
+  <div class="code" id="code">—</div>
+  <div id="needLogin" class="hidden">
+    <p>Sign in with your CoCo account to approve this device.</p>
+    <button class="btn primary" id="ssoBtn">Sign in with CoCo</button>
+  </div>
+  <div id="approveBox" class="hidden">
+    <p id="acctLine"></p>
+    <div class="row"><button class="btn primary" id="approveBtn">Approve device link</button></div>
+  </div>
+  <div id="doneBox" class="hidden">
+    <p class="ok"><b>Device linked ✓</b></p>
+    <p>You can return to the app now — it will pick up the link automatically.</p>
+  </div>
+  <p class="err" id="err"></p>
+  <p class="hint"><a href="/chat">Open BatchDaddy Chat</a> · <a href="/">Tracker dashboard</a></p>
+</div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  const code = (params.get('code') || '').trim().toUpperCase();
+  let config = {};
+  async function api(path, opts = {}) {
+    const init = { method: opts.method || 'GET', credentials: 'same-origin', headers: { ...(opts.headers || {}) } };
+    if (opts.body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opts.body); }
+    const res = await fetch(path, init);
+    const text = await res.text();
+    let data = null; try { data = text ? JSON.parse(text) : null; } catch (_) { data = { detail: text }; }
+    if (!res.ok) { const err = new Error((data && (data.detail?.message || data.detail || data.error)) || ('HTTP ' + res.status)); err.status = res.status; throw err; }
+    return data;
+  }
+  function sso() {
+    const ret = location.origin + '/link?code=' + encodeURIComponent(code);
+    location.href = (config.sso_url || 'https://cocoio.cc/chat-sso.html') + '?return=' + encodeURIComponent(ret);
+  }
+  async function boot() {
+    $('code').textContent = code || 'missing code';
+    try { config = await api('/api/chat/config'); } catch (_) {}
+    $('ssoBtn').onclick = sso;
+    if (!code) { $('err').textContent = 'No link code in the URL.'; return; }
+    const m = location.hash.match(/sso=([^&]+)/);
+    if (m) {
+      const tok = decodeURIComponent(m[1]);
+      history.replaceState(null, '', location.pathname + location.search);
+      try { await api('/api/chat/session', { method: 'POST', body: { account_token: tok } }); }
+      catch (e) { $('err').textContent = e.message; }
+    }
+    let me = null;
+    try { me = await api('/api/chat/me'); } catch (_) {}
+    if (!me) { $('needLogin').classList.remove('hidden'); return; }
+    const acc = me.account || {};
+    $('acctLine').textContent = 'Connected as ' + (acc.account_id || me.owner_id) + (acc.wallet_address ? ' · wallet ' + acc.wallet_address.slice(0, 8) + '…' : '');
+    $('approveBox').classList.remove('hidden');
+    $('approveBtn').onclick = async () => {
+      $('err').textContent = ''; $('approveBtn').disabled = true;
+      try {
+        await api(`/api/chat/link/${encodeURIComponent(code)}/approve`, { method: 'POST' });
+        $('approveBox').classList.add('hidden');
+        $('doneBox').classList.remove('hidden');
+      } catch (e) { $('err').textContent = e.message; $('approveBtn').disabled = false; }
+    };
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

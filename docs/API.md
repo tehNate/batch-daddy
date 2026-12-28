@@ -385,6 +385,25 @@ See [`DOCUMENT_JOBS.md`](DOCUMENT_JOBS.md) for the full manual.
 Worker register/heartbeat now accept `capabilities` (list), `app_version`, and `models`. Document content is purged after 72 hours; tracker metadata/ledger is permanent.
 
 
+## Chat, BATCH credit and AI BatchPlan projects (2026-12-28, v0.5.0)
+
+Full guide: [`BATCH_CHAT_PLANS.md`](BATCH_CHAT_PLANS.md). Web chat: `https://batch.cocoio.cc/chat`.
+
+- `GET /api/chat/config`, `/api/chat/tariff` (admin `PUT`), `GET /api/chat/me`.
+- `POST /api/chat/session` (short-lived account token → HttpOnly cookie), `POST /api/chat/session/logout`.
+- Device link: `POST /api/chat/link/start`, `GET /api/chat/link/{code}?poll_secret=`, `POST /api/chat/link/{code}/approve`.
+- `POST /api/accounts/chat-token` (service token) — short-lived SSO token for `cocoio.cc/chat-sso.html`.
+- Conversations: `GET/POST /api/chat/conversations`, `GET/DELETE /api/chat/conversations/{id}`,
+  `POST /api/chat/turns` / `/api/chat/conversations/{id}/turns`, `GET /api/chat/turns/{id}?wait=15`,
+  `POST /api/chat/turns/{id}/cancel`.
+- Credits: `GET /api/credits/balance`, `GET /api/credits/ledger`, `POST /api/credits/deposit` (admin/service;
+  `{owner_type, owner_id, amount, tx_hash}` or `{from_address, amount, tx_hash, block}`). No rate limits —
+  tracker turns and project deploys debit prepaid BATCH credit; insufficient balance = HTTP 402.
+- Plans/projects: `POST /api/plans/validate`, `POST /api/projects/uploads` (multipart files),
+  `POST /api/projects`, `GET /api/projects`, `GET /api/projects/{id}`, `POST /api/projects/{id}/cancel`.
+- Chat and project jobs are private (`is_private=1`): excluded from public `/api/jobs` and 404 on public
+  `/api/jobs/{id}`. Static pages `/chat` and `/link` are served by the tracker.
+
 ## Desktop / LLM endpoints (2026-12-26)
 
 - `GET /api/models`, `GET /api/models/{id}` — model catalog.

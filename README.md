@@ -7,13 +7,22 @@ tracks usage, accrues rewards in the company's own CoCo sub-coin, and prepares
 payout batches that the company signs itself. The tracker never holds treasury
 keys.
 
-> **Status:** tracker 0.4.1. The platform BATCH pool remains dev asset #1023;
-> the real **mainnet BATCH** is asset #1011 (Nov 30 2026) with the
-> `batchdaddy-mainnet` company. Tasks store verified results, `MATMUL_I32` is
-> checked server-side, and payouts record per-recipient tx/block receipts.
-> Mainnet companies are **pending** until their on-chain asset owner, symbol,
-> and decimals verify. The Android worker is
-> [NPU King](https://github.com/tehNate/npu-king).
+> **Status:** tracker **0.5.0** (BATCH-paid chat + AI BatchPlan projects).
+> The platform BATCH pool remains dev asset #1023; the real **mainnet BATCH**
+> is asset #1011 (Nov 30 2026) with the `batchdaddy-mainnet` company. Tasks
+> store verified results, `MATMUL_I32` is checked server-side, and payouts
+> record per-recipient tx/block receipts. Mainnet companies are **pending**
+> until their on-chain asset owner, symbol, and decimals verify. The Android
+> worker is [NPU King](https://github.com/tehNate/npu-king) (0.9.0 adds Chat).
+>
+> **Chat 0.5.0:** `https://batch.cocoio.cc/chat` (and the Chat tab in
+> BatchDaddy Desktop 0.2.0 / Chat panel in NPU King 0.9.0). Local Qwen is free;
+> BATCH mode debits prepaid BATCH credit (top up by sending BATCH #1011 to the
+> treasury; scanner auto-credits) and runs each turn as a paid tracker job. No
+> rate limits. The assistant drafts **BatchPlan v1** cards that validate,
+> estimate, deploy as tracker jobs/projects (LLM feeds, document OCR jobs,
+> linear multi-stage pipelines) and refund unused credit. See
+> [`docs/BATCH_CHAT_PLANS.md`](docs/BATCH_CHAT_PLANS.md).
 
 ## What it does
 

@@ -11,6 +11,7 @@ import batchdaddy_pb2 as pb2
 import batchdaddy_pb2_grpc as pb2_grpc
 import tracker
 import documents
+import projects
 
 app = FastAPI(title="BatchDaddy Tracker + Relay")
 tracker.init_db()
@@ -18,8 +19,9 @@ tracker.register_routes(app)
 
 
 @app.on_event("startup")
-def _start_document_worker():
+def _start_background_workers():
     documents.start_background()
+    projects.start_background()
 
 
 class BatchDaddyServicer(pb2_grpc.BatchDaddyServicer):

@@ -544,6 +544,36 @@ def register_routes(app, connect, admin_check, valid_ss58) -> None:
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    @app.post("/api/accounts/chat-token")
+    def api_account_chat_token(request: Request, payload: dict = Body(...)):
+        """Service-only: mint a short-lived account token for batch.cocoio.cc chat SSO."""
+        if not _service_allowed(request):
+            raise HTTPException(status_code=403, detail="Service token required")
+        site = str(payload.get("site") or "").strip().lower()
+        user_id = str(payload.get("user_id") or "").strip()
+        try:
+            ttl = max(30, min(int(payload.get("ttl_s") or 300), 900))
+        except (TypeError, ValueError):
+            ttl = 300
+        if site not in SITES or not user_id:
+            raise HTTPException(status_code=400, detail="site and user_id required")
+        account_id = account_id_for(site, user_id)
+        acc = get_account(account_id)
+        if not acc:
+            raise HTTPException(status_code=404, detail="Account is not linked to BatchDaddy yet")
+        import tracker
+        with tracker.connect() as c:
+            row = c.execute("SELECT * FROM accounts WHERE account_id=?", (account_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Account not found")
+        token = sign_account_token(dict(row), ttl_s=ttl)
+        return {
+            "account_token": token,
+            "account_id": account_id,
+            "wallet_address": row["wallet_address"],
+            "expires_in": ttl,
+        }
+
     @app.get("/api/accounts/{account_id}")
     def api_account_get(request: Request, account_id: str):
         token = request.headers.get("x-account-token") or request.headers.get("authorization", "").removeprefix("Bearer ").strip()
