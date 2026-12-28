@@ -40,6 +40,13 @@ reward ledger. Failed or cancelled turns are refunded automatically.
 - **Debits**: atomic (`BEGIN IMMEDIATE`) before a chat turn or project deploy;
   insufficient balance returns **HTTP 402** with `{balance, needed}`. There are
   no per-day rate limits.
+- **Companies**: a company token pays from the company's own BATCH credit
+  ledger (same deposit endpoint with `owner_type: "company"`, credited by the
+  website/service token or admin). Projects/payouts follow the company's
+  normal reward policy; only BATCH-asset companies are accepted for paid chat.
+- **Uploads**: document file uploads go through nginx on batch.cocoio.cc with
+  a 10 MB request limit (`client_max_body_size 10m`) — keep per-request upload
+  batches under that.
 - **Refunds**: failed/cancelled turns refund the full price; finished/failed/
   cancelled projects refund `price − (spent + fee)` idempotently.
 
