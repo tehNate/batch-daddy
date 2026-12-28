@@ -65,14 +65,14 @@ def _account(user_id="1", wallet=ALICE):
                                     "wallet_address": wallet, "email_verified": True})
 
 
-def _worker(device, caps, address=BOB):
+def _worker(device, caps, address=BOB, account_token=""):
     models = [{"id": "qwen3.5-0.8b", "sha256": TEXT_SHA, "quantization": "Q4_0", "backend": "vulkan"}]
     w = tracker.register_worker(RegisterIn(
         device_id=device, device_secret="", device_name=device, npu=NPUIn(chipset="Desktop"),
         payout_address=address, capabilities=caps, app_version="0.2.0",
         platform="linux", device_class="desktop",
         hardware={"cpu": "x86_64", "ram_mb": 32768, "gpus": []},
-        backends=["vulkan", "cpu"], models=models,
+        backends=["vulkan", "cpu"], models=models, account_token=account_token,
     ), require_secret=False)
     return w["worker_id"], w["api_token"]
 
@@ -294,8 +294,8 @@ def test_plan_preview_deploy_runner_and_refund():
     _deposit(acc["account_id"], 5.0)
     client = _client()
     auth = {"X-Account-Token": acc["account_token"]}
-    wid, tok = _worker("desk", ["llm_generate"])
-    _join("batchdaddy-mainnet", wid, tok)
+    wid, tok = _worker("desk", ["llm_generate"], address=ALICE, account_token=acc["account_token"])
+    _join("batchdaddy-mainnet", wid, tok, address=ALICE)
 
     plan = _plan_two_stage()
     # preview without items -> needs input, no errors, incomplete estimate

@@ -404,6 +404,25 @@ Full guide: [`BATCH_CHAT_PLANS.md`](BATCH_CHAT_PLANS.md). Web chat: `https://bat
 - Chat and project jobs are private (`is_private=1`): excluded from public `/api/jobs` and 404 on public
   `/api/jobs/{id}`. Static pages `/chat` and `/link` are served by the tracker.
 
+## BatchBay: marketplace, private projects + invites, cart/queue; ModelDock (2026-12-28, v0.6.0)
+
+Full guide: [`BATCHBAY_MODELDOCK.md`](BATCHBAY_MODELDOCK.md). Web: `https://batch.cocoio.cc/explore`.
+
+- Owner: `POST /api/projects/{id}/publish` (`visibility` public|pool|private, `join_policy` open|approval|invite,
+  `pool_slug`, `category`, `tags`, `max_workers`), `POST /api/projects/{id}/unpublish`,
+  invites `POST/GET /api/projects/{id}/invites`, `DELETE /api/projects/{id}/invites/{invite_id}`,
+  members `GET /api/projects/{id}/members`, `POST /api/projects/{id}/members/{worker_id}` (`approve|reject|remove`).
+- Worker: `POST /api/market/projects/{id}/join` (`invite_code?`), `DELETE /api/market/projects/{id}/join`,
+  `POST /api/market/invites/redeem` (`code`), cart/queue `GET/POST /api/worker/queue`,
+  `DELETE /api/worker/queue/{project_id}`, `PUT /api/worker/queue` (`project_ids[]`).
+- Public: `GET /api/market/projects`, `GET /api/market/projects/{id}`, `GET /api/market/pools`, `GET /explore`.
+- Private projects are unlisted; invite codes `BD-XXXX-XXXX` are stored hashed and shown once. Project jobs
+  are claimable only by active members / owning team, and queued projects are preferred in `next_task`.
+- ModelDock: `GET /api/modeldock/config`, `GET /api/modeldock/models`, `GET /api/modeldock/models/{id}`,
+  `POST /api/modeldock/versions`, chunked uploads `PUT /api/modeldock/uploads/{id}/chunks/{index}`,
+  `POST /api/modeldock/uploads/{id}/complete`, `POST /api/modeldock/versions/{id}/publish`,
+  `GET /api/modeldock/files/{file_id}`. Own SQLite DB + 110 disk storage; public/pool/private visibility.
+
 ## Desktop / LLM endpoints (2026-12-26)
 
 - `GET /api/models`, `GET /api/models/{id}` — model catalog.

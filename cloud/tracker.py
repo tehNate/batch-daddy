@@ -36,6 +36,8 @@ import company
 import credits
 import documents
 import llm
+import market
+import modeldock
 import projects
 
 DB_PATH = os.environ.get("BATCHDADDY_DB", "/opt/batchdaddy/tracker.db")
@@ -250,6 +252,8 @@ def init_db() -> None:
     credits.ensure_schema(c)
     chat.ensure_schema(c)
     projects.ensure_schema(c)
+    market.ensure_schema(c)
+    modeldock.ensure_schema()
     with connect() as c:
         try:
             ensure_open_test_job(c)
@@ -1173,14 +1177,31 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
                     (st["task_id"],),
                 )
         company_ids = company.worker_company_ids(c, worker_id)
-        placeholders = ','.join('?' for _ in company_ids)
+        placeholders = ','.join('?' for _ in company_ids) or 'NULL'
+        # Project jobs are gated to active project members (or the owning
+        # account's linked worker / owning company's pool), and queued (cart)
+        # projects are preferred over other work.
+        project_gate = f"""(COALESCE(j.project_id,'') != '' AND (
+                      EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id=j.project_id AND pm.worker_id=? AND pm.status='active')
+                      OR EXISTS (SELECT 1 FROM projects p WHERE p.id=j.project_id AND (
+                           (p.owner_type='account' AND p.owner_id=? AND ? != '')
+                           OR (p.owner_type='company' AND p.owner_id IN ({placeholders}))
+                      ))
+                   ))"""
         candidates = c.execute(
-            f"""SELECT t.*, j.job_type FROM tasks t JOIN jobs j ON j.job_id = t.job_id
+            f"""SELECT t.*, j.job_type, CASE WHEN q.project_id IS NULL THEN 1 ELSE 0 END AS _qmiss,
+                       COALESCE(q.position, 0) AS _qpos
+                FROM tasks t JOIN jobs j ON j.job_id = t.job_id
+                LEFT JOIN worker_queue q ON q.worker_id = ? AND q.project_id = j.project_id AND COALESCE(j.project_id,'') != ''
                 WHERE t.status='PENDING'
-                  AND COALESCE(j.state,'DISPATCHING') NOT IN ('CLOSED','PAUSED')
-                  AND (j.company_id IS NULL OR j.company_id IN ({placeholders}) OR COALESCE(j.open_to_all,0)=1)
-                ORDER BY t.priority DESC, t.rowid ASC LIMIT 200""",
-            tuple(company_ids),
+                  AND COALESCE(j.state,'DISPATCHING') NOT IN ('CLOSED','PAUSED','CANCELLED')
+                  AND (
+                    (COALESCE(j.project_id,'') = ''
+                     AND (j.company_id IS NULL OR j.company_id IN ({placeholders}) OR COALESCE(j.open_to_all,0)=1))
+                    OR {project_gate}
+                  )
+                ORDER BY _qmiss ASC, _qpos ASC, t.priority DESC, t.rowid ASC LIMIT 200""",
+            tuple([worker_id] + list(company_ids) + [worker_id, account_id, account_id] + list(company_ids)),
         ).fetchall()
         chosen = None
         for task in candidates:
@@ -1228,9 +1249,13 @@ def next_task(worker_id: str, token: str = "", allow_legacy: bool = False) -> Op
             f"""SELECT j.* FROM jobs j
                 WHERE COALESCE(j.unlimited,0)=1 AND COALESCE(j.dynamic_tasks,0)=1
                   AND COALESCE(j.state,'OPEN') NOT IN ('CLOSED','PAUSED','COMPLETE','FAILED','PARTIAL')
-                  AND (j.company_id IS NULL OR j.company_id IN ({placeholders}) OR COALESCE(j.open_to_all,0)=1)
+                  AND (
+                    (COALESCE(j.project_id,'') = ''
+                     AND (j.company_id IS NULL OR j.company_id IN ({placeholders}) OR COALESCE(j.open_to_all,0)=1))
+                    OR {project_gate}
+                  )
                 ORDER BY j.priority DESC, j.created_at ASC""",
-            tuple(company_ids),
+            tuple(list(company_ids) + [worker_id, account_id, account_id] + list(company_ids)),
         ).fetchall()
         for job in open_jobs:
             if not _open_job_caps_ok(job, worker_caps, worker_model_pairs, worker_model_ids):
@@ -1837,7 +1862,7 @@ def register_routes(app: FastAPI) -> None:
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "service": "batchdaddy-tracker", "version": os.environ.get("BATCHDADDY_VERSION", "0.5.0"),
+        return {"status": "ok", "service": "batchdaddy-tracker", "version": os.environ.get("BATCHDADDY_VERSION", "0.6.0"),
                 "asset_id": ASSET_ID or None, "time": _iso()}
 
     @app.post("/api/worker/register")
@@ -2291,3 +2316,5 @@ def register_routes(app: FastAPI) -> None:
     accounts.register_routes(app, connect, _is_admin, valid_ss58)
     chat.register_routes(app)
     projects.register_routes(app)
+    market.register_routes(app)
+    modeldock.register_routes(app)

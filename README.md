@@ -7,7 +7,7 @@ tracks usage, accrues rewards in the company's own CoCo sub-coin, and prepares
 payout batches that the company signs itself. The tracker never holds treasury
 keys.
 
-> **Status:** tracker **0.5.0** (BATCH-paid chat + AI BatchPlan projects).
+> **Status:** tracker **0.6.0** (BatchBay marketplace + private-project invite codes + worker cart/queue + ModelDock registry on 110 disk/SQLite). See [`docs/BATCHBAY_MODELDOCK.md`](docs/BATCHBAY_MODELDOCK.md).
 > The platform BATCH pool remains dev asset #1023; the real **mainnet BATCH**
 > is asset #1011 (Nov 30 2026) with the `batchdaddy-mainnet` company. Tasks
 > store verified results, `MATMUL_I32` is checked server-side, and payouts

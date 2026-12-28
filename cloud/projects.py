@@ -654,6 +654,9 @@ def _start_stage(project: dict[str, Any], stage: dict[str, Any], stage_row: dict
                     backend_weights=stage["backend_weights"],
                 )
                 made = llm.create_llm_job(llm_in, job_company, submitter="project", is_private=True)
+                with tracker.connect() as c:
+                    c.execute("UPDATE jobs SET project_id=? WHERE job_id=?", (pid, made["job_id"]))
+                    c.commit()
                 job_ids = [made["job_id"]]
                 expected = 1
                 items: list[str] = []
@@ -685,7 +688,7 @@ def _start_stage(project: dict[str, Any], stage: dict[str, Any], stage_row: dict
                     {"key": f"{off + i}", "data": txt} for i, txt in enumerate(chunk)
                 ]})
             with tracker.connect() as c:
-                c.execute("UPDATE jobs SET is_private=1 WHERE job_id=?", (job_id,))
+                c.execute("UPDATE jobs SET is_private=1, project_id=? WHERE job_id=?", (pid, job_id))
                 c.commit()
             job_ids = [job_id]
             expected = len(items)
@@ -719,7 +722,7 @@ def _start_stage(project: dict[str, Any], stage: dict[str, Any], stage_row: dict
             job_ids.append(made["job_id"])
         with tracker.connect() as c:
             for jid in job_ids:
-                c.execute("UPDATE jobs SET is_private=1 WHERE job_id=?", (jid,))
+                c.execute("UPDATE jobs SET is_private=1, project_id=? WHERE job_id=?", (pid, jid))
             c.commit()
         expected = len(rows)
 
@@ -1060,6 +1063,12 @@ def get_project(identity: dict[str, Any], pid: str, include_results: bool = True
             "spent_batch": round(float(proj["spent_batch"] or 0), 2),
             "refunded_batch": round(float(proj["refunded_batch"] or 0), 2),
             "fee_pct": float(tariff["project_fee_pct"]),
+            "visibility": proj.get("visibility") or "private",
+            "join_policy": proj.get("join_policy") or "invite",
+            "pool_slug": proj.get("pool_slug") or proj.get("company_slug") or "",
+            "category": proj.get("category") or "",
+            "tags": [t for t in (proj.get("tags") or "").split(",") if t],
+            "published_at": _iso(proj["published_at"]) if proj.get("published_at") else None,
             "plan": spec, "stages": stages_out,
             "created_at": _iso(proj["created_at"]), "updated_at": _iso(proj["updated_at"]),
             "completed_at": _iso(proj["completed_at"]) if proj["completed_at"] else None,

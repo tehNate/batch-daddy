@@ -828,7 +828,7 @@ def register_routes(app: Any) -> None:
         t = credits.tariff()
         return {
             "service": "batchdaddy-chat",
-            "version": os.environ.get("BATCHDADDY_VERSION", "0.5.0"),
+            "version": os.environ.get("BATCHDADDY_VERSION", "0.6.0"),
             "sso_url": sso_url(),
             "website_url": os.environ.get("BATCH_WEBSITE_URL", "https://cocoio.cc"),
             "chat_url": f"{_public_url()}/chat",
