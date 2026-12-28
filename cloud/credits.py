@@ -225,8 +225,13 @@ def debit(owner_type: str, owner_id: str, amount: float, kind: str, ref: str,
     import tracker
     amount = q(amount)
     if amount <= 0:
-        return {"ok": True, "amount": 0.0, "balance": balance(tracker.connect() if conn is None else conn, owner_type, owner_id),
-                "idempotent": False}
+        own = conn is None
+        c = conn or tracker.connect()
+        try:
+            return {"ok": True, "amount": 0.0, "balance": balance(c, owner_type, owner_id), "idempotent": False}
+        finally:
+            if own:
+                c.close()
     if kind not in KINDS:
         raise ValueError(f"invalid credit kind: {kind}")
     own = conn is None
